@@ -95,13 +95,7 @@ pub(crate) fn insert_unique(
     part: Option<&str>,
     mut entry: I18nEntry,
 ) {
-    let is_same = |other: &I18nEntry| {
-        other.value == entry.value
-            && other.source == entry.source
-            && other.contexts == entry.contexts
-            && other.obsolete == entry.obsolete
-    };
-    if entries.get(&entry.key).is_some_and(is_same) {
+    if entries.get(&entry.key) == Some(&entry) {
         return;
     }
     let name = |attempt: usize| match (attempt, part) {
@@ -165,6 +159,7 @@ pub(crate) fn by_name(entries: Vec<I18nEntry>) -> IndexMap<String, I18nEntry> {
 pub mod android_xml;
 pub mod arb;
 pub mod captivate_xml;
+mod comments;
 pub mod csv_format;
 pub mod excel;
 pub mod hjson;
@@ -198,6 +193,7 @@ mod xml;
 pub mod yaml_plain;
 pub mod yaml_rails;
 
+pub(crate) use comments::*;
 pub(crate) use nested::*;
 pub use plural_rules::{numbered_plural_forms, plural_form};
 pub use xml::get_attr;
@@ -420,7 +416,7 @@ struct AnyEncoding<P> {
 impl<P> AnyEncoding<P> {
     fn decode<'a>(&self, content: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
         let units = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
-            let units: Vec<u16> = bytes.chunks_exact(2).map(|b| unit([b[0], b[1]])).collect();
+            let units: Vec<u16> = bytes.as_chunks().0.iter().map(|b| unit(*b)).collect();
             String::from_utf16(&units).map(String::into_bytes)
         };
         let decoded = match content {

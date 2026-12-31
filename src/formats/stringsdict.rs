@@ -102,6 +102,7 @@ fn parse_entry_dict(key: &str, dict: &plist::Dictionary) -> Result<I18nEntry, Pa
     let is_single_var =
         variables.len() == 1 && var_names.len() == 1 && pattern == format!("%#@{}@", var_names[0]);
 
+    let mut format_ext = None;
     let value = if variables.is_empty() {
         EntryValue::Simple(format_key)
     } else if is_single_var {
@@ -111,28 +112,21 @@ fn parse_entry_dict(key: &str, dict: &plist::Dictionary) -> Result<I18nEntry, Pa
             .next()
             .expect("len == 1 checked above");
         let mut set = var.plural_set;
+        format_ext = Some(FormatExtension::Stringsdict(StringsdictExt {
+            position: var.arg_num,
+            format_specifier: var.format_specifier,
+            ..Default::default()
+        }));
         // Without the variable, the texts have to say which argument is the number.
         if let Some(position) = var.arg_num.filter(|position| *position > 1) {
             for text in set.texts_mut() {
-                *text = with_positions(text, position as usize);
+                *text = with_positions(text, position);
             }
         }
         EntryValue::Plural(set)
     } else {
         // Multi-variable → EntryValue::MultiVariablePlural
         EntryValue::MultiVariablePlural(MultiVariablePlural { pattern, variables })
-    };
-
-    // Store the format_spec_type in extension for round-trip fidelity.
-    // For single-var entries, also preserve the format_specifier and variable name.
-    let format_ext = match &value {
-        EntryValue::Plural(_) => {
-            // For single var, we need to remember the variable name and format specifier
-            // so the writer can reconstruct the stringsdict structure.
-            // We store the variable name in properties and format_specifier in ext.
-            None
-        }
-        _ => None,
     };
 
     Ok(I18nEntry {
@@ -183,6 +177,14 @@ impl FormatParser for Parser {
                 }
             }
         }
+
+        // All that is in an entry is about its text.
+        let comments = plist_comments(&xml_lines(content)).into_iter();
+        let comments = comments.map(|(key, text)| {
+            let names = split_key(&key).into_iter();
+            (names.take(1).collect(), text)
+        });
+        attach_comments(&mut entries, comments.collect(), CommentRole::General);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -275,39 +277,52 @@ static ARGUMENT: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Which argument is the number, and its type: 2 and `lld` for `%@ has %lld
 /// files`. Without a number, `%@` means that it is passed as an object.
-fn number_argument(set: &PluralSet) -> (usize, String) {
+fn number_argument(set: &PluralSet) -> (u32, String) {
     let forms = [&set.zero, &set.one, &set.two, &set.few, &set.many];
     let texts = std::iter::once(&set.other).chain(forms.into_iter().flatten());
     let is_object = |argument: &Captures| argument.get(2).is_some_and(|t| t.as_str() == "@");
-    let is_number = |argument: &Captures| NUMBER.is_match(&argument[0]);
     let has_position = |argument: &Captures| argument.get(1).is_some();
     let find = |is_wanted: &dyn Fn(&Captures) -> bool| {
         texts.clone().find_map(|text| {
             let arguments = ARGUMENT.captures_iter(text).filter(|a| &a[0] != "%%");
             let (i, found) = arguments.enumerate().find(|(_, a)| is_wanted(a))?;
             let position = found.get(1).and_then(|n| n.as_str().parse().ok());
-            Some((position.unwrap_or(i + 1), found[2].to_string()))
+            let position = position.or(u32::try_from(i + 1).ok())?;
+            Some((position, found[2].to_string()))
         })
     };
     // One form can leave the position to the others.
-    let found = find(&|argument| is_number(argument) && has_position(argument))
-        .or_else(|| find(&is_number))
-        .or_else(|| find(&is_object));
-    found.unwrap_or_else(|| (1, "d".to_string()))
+    let kinds: [&dyn Fn(&Captures) -> bool; 3] = [&is_count, &is_number, &is_object];
+    let mut found = kinds.into_iter().filter_map(|is_kind| {
+        let positioned = find(&|argument| is_kind(argument) && has_position(argument));
+        positioned.or_else(|| find(is_kind))
+    });
+    found.next().unwrap_or_else(|| (1, "d".to_string()))
+}
+
+fn is_number(argument: &Captures) -> bool {
+    NUMBER.is_match(&argument[0])
+}
+
+/// "%1$.1f MB in %2$d files" is about the files: a count is a whole number.
+fn is_count(argument: &Captures) -> bool {
+    is_number(argument) && argument[0].ends_with(['d', 'i', 'u', 'o', 'x', 'X'])
 }
 
 /// Give every placeholder its position, where the number is not the first one.
-fn with_positions(text: &str, number: usize) -> String {
+fn with_positions(text: &str, number: u32) -> String {
     let mut others = (1..).filter(|position| *position != number);
+    let has_count = ARGUMENT.captures_iter(text).any(|a| is_count(&a));
     let mut has_number = false;
     let add = |argument: &Captures| {
         let whole = &argument[0];
         if whole == "%%" || argument.get(1).is_some() {
             return whole.to_string();
         }
-        let is_number = NUMBER.is_match(whole) && !has_number;
-        has_number |= is_number;
-        let position = match is_number {
+        let is_number = if has_count { is_count } else { is_number };
+        let is_the_number = is_number(argument) && !has_number;
+        has_number |= is_the_number;
+        let position = match is_the_number {
             true => number,
             false => others.next().expect("numbers do not end"),
         };
@@ -325,7 +340,11 @@ impl FormatWriter for Writer {
                 EntryValue::Plural(plural_set) => {
                     // Single-variable plural → reconstruct stringsdict structure
                     let var_name = derive_var_name(key);
-                    let (position, format_specifier) = number_argument(plural_set);
+                    let (mut position, mut format_specifier) = number_argument(plural_set);
+                    if let Some(FormatExtension::Stringsdict(ext)) = &entry.format_ext {
+                        position = ext.position.unwrap_or(1);
+                        format_specifier = ext.format_specifier.clone().unwrap_or(format_specifier);
+                    }
                     let mut plural_set = plural_set.clone();
                     let mut key = format!("%#@{var_name}@");
                     if position > 1 {

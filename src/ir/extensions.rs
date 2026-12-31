@@ -75,6 +75,10 @@ pub struct IosStringsExt {}
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StringsdictExt {
     pub format_spec_type: Option<String>,
+    /// Which argument the number is
+    pub position: Option<u32>,
+    /// The type of the number, such as `lld`
+    pub format_specifier: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -116,6 +120,9 @@ pub struct YamlRailsExt {}
 pub struct Xliff2Ext {
     pub can_resegment: Option<bool>,
     pub original_data: IndexMap<String, String>,
+    /// The ids of the files in a document by the parts that their entries name. The
+    /// only file has the part "".
+    pub file_ids: IndexMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -165,6 +172,8 @@ pub struct IniExt {
     pub section: Option<String>,
     pub delimiter: Option<char>,
     pub comment_char: Option<char>,
+    /// Every text is in quotes.
+    pub quoted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

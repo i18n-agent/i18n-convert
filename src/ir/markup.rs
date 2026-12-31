@@ -83,7 +83,7 @@ impl I18nEntry {
     pub(crate) fn tagged_value(&self) -> Option<(&EntryValue, &[InlineTag])> {
         let markup = self.markup.as_ref()?;
         let is_current = markup.plain_value().as_ref() == Some(&self.value);
-        Some((markup.value.as_ref()?, markup.tags.as_slice())).filter(|_| is_current)
+        is_current.then_some((markup.value.as_ref()?, markup.tags.as_slice()))
     }
 
     /// Whether the text only names another one, such as `@string/title` on Android.

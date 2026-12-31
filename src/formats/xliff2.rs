@@ -198,7 +198,8 @@ impl FormatParser for Parser {
 
         // File-level data
         let mut file_original: Option<String> = None;
-        let mut file_count = 0;
+        let mut file_ids: IndexMap<String, String> = IndexMap::new();
+        let mut part = String::new();
         // xml:space="preserve" on the file and on the current unit
         let mut file_preserves = false;
         let mut unit_preserves = false;
@@ -220,7 +221,11 @@ impl FormatParser for Parser {
                             state = ParseState::File;
                             keep_prefixes(e, &mut metadata);
                             file_original = get_attr(e, b"original");
-                            file_count += 1;
+                            let id = get_attr(e, b"id").unwrap_or_default();
+                            let is_new = |part: &String| !file_ids.contains_key(part);
+                            let name = file_original.clone().filter(is_new);
+                            part = name.unwrap_or_else(|| id.clone());
+                            file_ids.insert(part.clone(), id);
                             file_preserves = preserves_space(e).unwrap_or(false);
                         }
                         "group" => {
@@ -351,7 +356,7 @@ impl FormatParser for Parser {
 
                                 let entry = I18nEntry {
                                     key: unit.id,
-                                    part: file_original.clone(),
+                                    part: Some(part.clone()),
                                     value: EntryValue::Simple(value.unwrap_or_default()),
                                     markup,
                                     comments,
@@ -360,14 +365,14 @@ impl FormatParser for Parser {
                                     state,
                                     format_ext: has_data.then(|| {
                                         FormatExtension::Xliff2(Xliff2Ext {
-                                            can_resegment: None,
                                             original_data: unit.data,
+                                            ..Default::default()
                                         })
                                     }),
                                     ..Default::default()
                                 };
 
-                                insert_unique(&mut entries, file_original.as_deref(), entry);
+                                insert_unique(&mut entries, Some(&part), entry);
                             }
                             state = state_stack.pop().unwrap_or(ParseState::File);
                         }
@@ -391,10 +396,12 @@ impl FormatParser for Parser {
             buf.clear();
         }
 
-        if file_count < 2 {
+        if file_ids.len() < 2 {
             for entry in entries.values_mut() {
                 entry.part = None;
             }
+            let ids = file_ids.into_values();
+            file_ids = ids.map(|id| (String::new(), id)).collect();
         }
 
         // Set file-level extension
@@ -407,6 +414,7 @@ impl FormatParser for Parser {
                 }
                 m
             },
+            file_ids,
         }));
 
         Ok(I18nResource { metadata, entries })
@@ -429,6 +437,7 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            repeated_texts: true,
             ..Default::default()
         }
     }
@@ -465,13 +474,24 @@ impl FormatWriter for Writer {
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         let has_sources = has_sources(resource);
+        let no_ids = IndexMap::new();
+        let ids = match &resource.metadata.format_ext {
+            Some(FormatExtension::Xliff2(ext)) => &ext.file_ids,
+            _ => &no_ids,
+        };
         let mut number = 0;
         for (i, (part, units)) in document_files(resource).into_iter().enumerate() {
             // <file>
             let mut file_start = BytesStart::new("file");
-            file_start.push_attribute(("id", format!("f{}", i + 1).as_str()));
+            let id = ids
+                .get(part.unwrap_or_default())
+                .filter(|id| !id.is_empty());
+            let id = id.map_or_else(|| format!("f{}", i + 1), String::clone);
+            file_start.push_attribute(("id", id.as_str()));
 
-            if let Some(original) = part.or(original_file(&resource.metadata)) {
+            // A file without a name goes by its id.
+            let original = part.or(original_file(&resource.metadata));
+            if let Some(original) = original.filter(|original| *original != id) {
                 push_text_attr(&mut file_start, "original", original);
             }
 

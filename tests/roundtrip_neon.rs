@@ -198,8 +198,8 @@ fn parse_comments_fixture() {
         .entries
         .get("nav.home")
         .expect("nav.home should exist");
-    assert_eq!(home.comments.len(), 1);
-    assert_eq!(home.comments[0].text, "Home page link");
+    let texts: Vec<&str> = home.comments.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, ["Navigation section", "Home page link"]);
 }
 
 // ---------------------------------------------------------------------------

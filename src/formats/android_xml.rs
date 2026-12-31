@@ -227,8 +227,18 @@ fn xml_error(error: quick_xml::Error) -> ParseError {
     ParseError::Xml(error.to_string())
 }
 
-/// Read the `<item>` elements in the XML of a list, each with its quantity.
-fn read_items(xml: &str) -> Result<Vec<(String, String)>, ParseError> {
+fn comment_of(text: &[u8]) -> Comment {
+    Comment {
+        text: String::from_utf8_lossy(text).trim().to_string(),
+        role: CommentRole::General,
+        priority: None,
+        annotates: None,
+    }
+}
+
+/// Read the `<item>` elements in the XML of a list, each with its quantity, and the
+/// comments between them.
+fn read_items(xml: &str, comments: &mut Vec<Comment>) -> Result<Vec<(String, String)>, ParseError> {
     let mut reader = Reader::from_str(xml);
     let mut items = Vec::new();
     loop {
@@ -241,6 +251,7 @@ fn read_items(xml: &str) -> Result<Vec<(String, String)>, ParseError> {
             Event::Empty(tag) if tag.name().as_ref() == b"item" => {
                 items.push((quantity(&tag), String::new()));
             }
+            Event::Comment(text) => comments.push(comment_of(&text)),
             Event::Eof => return Ok(items),
             _ => {}
         }
@@ -271,27 +282,30 @@ impl FormatParser for Parser {
             source_format: FormatId::AndroidXml,
             ..Default::default()
         };
-        let mut entries = IndexMap::new();
+        let mut entries: IndexMap<String, I18nEntry> = IndexMap::new();
         let mut comments = Vec::new();
         let mut has_blank_line = false;
+        // The key of the text that ends on this line
+        let mut beside: Option<String> = None;
 
         loop {
             let (tag, is_empty) = match reader.read_event().map_err(xml_error)? {
                 Event::Text(space) => {
-                    has_blank_line = space.iter().filter(|b| **b == b'\n').count() > 1;
+                    let breaks = space.iter().filter(|b| **b == b'\n').count();
+                    has_blank_line = breaks > 1;
+                    beside = beside.filter(|_| breaks == 0);
                     continue;
                 }
                 Event::Comment(comment) => {
+                    if let Some(entry) = beside.as_ref().and_then(|key| entries.get_mut(key)) {
+                        entry.comments.push(comment_of(&comment));
+                        continue;
+                    }
                     // What is above a blank line is not about the next entry.
                     if std::mem::take(&mut has_blank_line) {
                         comments.clear();
                     }
-                    comments.push(Comment {
-                        text: String::from_utf8_lossy(&comment).trim().to_string(),
-                        role: CommentRole::General,
-                        priority: None,
-                        annotates: None,
-                    });
+                    comments.push(comment_of(&comment));
                     continue;
                 }
                 Event::Start(tag) => (tag, false),
@@ -331,7 +345,7 @@ impl FormatParser for Parser {
             };
             let items = match kind.as_str() {
                 "string" => vec![(String::new(), xml)],
-                _ => read_items(&xml)?,
+                _ => read_items(&xml, &mut comments)?,
             };
             let mut quantities = Vec::new();
             let mut texts = Vec::new();
@@ -380,6 +394,7 @@ impl FormatParser for Parser {
                 format_ext: ext.map(FormatExtension::AndroidXml),
                 ..Default::default()
             };
+            beside = Some(entry.key.clone());
             entries.insert(entry.key.clone(), entry);
         }
 
@@ -506,11 +521,34 @@ fn has_unnumbered_substitutions(text: &str) -> bool {
     count > 1 && unnumbered
 }
 
+/// The words that Java keeps for itself. Each name becomes one in its code.
+const KEYWORDS: &str = "abstract assert boolean break byte case catch char class const continue \
+    default do double else enum extends false final finally float for goto if implements import \
+    instanceof int interface long native new null package private protected public return short \
+    static strictfp super switch synchronized this throw throws transient true try void volatile \
+    while";
+
 /// The names the resource compiler accepts.
 fn is_valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
         && chars.all(|c| c.is_alphanumeric() || "_.-".contains(c))
+        && !KEYWORDS.split_whitespace().any(|word| word == name)
+}
+
+/// The name in the code, where `a.b` and `a-b` are the same.
+fn field_of(entry: &I18nEntry) -> String {
+    let name = name_of(entry).replace(['.', '-'], "_");
+    let kind = kind_of(&entry.value).replace("string-array", "array");
+    format!("R.{kind}.{name}")
+}
+
+/// Whether Android takes a `%` for the start of a placeholder that is none, as in
+/// "25% off".
+fn has_false_placeholder(text: &str) -> bool {
+    static PERCENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"%%|%[-+#0,(]* [-+#0,( ]*[a-zA-Z]").expect("valid regex"));
+    PERCENT.find_iter(text).any(|found| found.as_str() != "%%")
 }
 
 /// XML comments must not contain `--`.
@@ -544,7 +582,8 @@ fn write_attributes(entry: &I18nEntry) -> String {
         Some(FormatExtension::AndroidXml(ext)) => ext.clone(),
         _ => AndroidXmlExt::default(),
     };
-    let is_refused = |text: &String| has_unnumbered_substitutions(text);
+    let is_refused =
+        |text: &String| has_unnumbered_substitutions(text) || has_false_placeholder(text);
     let formatted = ext.formatted.or_else(|| match &entry.value {
         EntryValue::Simple(text) if entry.translatable != Some(false) && is_refused(text) => {
             Some(false)
@@ -668,6 +707,28 @@ impl FormatWriter for Writer {
             let entry = resource.entries.get(key);
             is_valid_name(entry.map_or(key, name_of))
         };
-        rejected_names(resource, "Android", is_valid)
+        let mut warnings = rejected_names(resource, "Android", is_valid);
+        let mut fields: IndexMap<String, Vec<&I18nEntry>> = IndexMap::new();
+        for entry in resource.entries.values() {
+            fields.entry(field_of(entry)).or_default().push(entry);
+        }
+        // The variants of a text for different products have one name.
+        fields.retain(|_, entries| entries.iter().any(|e| name_of(e) != name_of(entries[0])));
+        if let Some((field, _)) = fields.first() {
+            let keys = fields.values().flatten().map(|entry| entry.key.clone());
+            let keys: Vec<String> = keys.collect();
+            warnings.push(DataLossWarning {
+                severity: WarningSeverity::Error,
+                message: format!(
+                    "{} entries have the same name in the code as another one, such as {field}, \
+                     which finds only one of them",
+                    keys.len()
+                ),
+                count: keys.len(),
+                affected_keys: keys,
+                lost_attribute: "names".to_string(),
+            });
+        }
+        warnings
     }
 }

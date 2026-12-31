@@ -398,6 +398,7 @@ fn ini_writer_root_keys_before_sections() {
                 section: Some("section".to_string()),
                 delimiter: Some('='),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         },
@@ -412,6 +413,7 @@ fn ini_writer_root_keys_before_sections() {
                 section: None,
                 delimiter: Some('='),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         },
@@ -424,6 +426,7 @@ fn ini_writer_root_keys_before_sections() {
                 section: None,
                 delimiter: Some('='),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         },

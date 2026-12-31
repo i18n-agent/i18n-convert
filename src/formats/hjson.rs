@@ -547,6 +547,7 @@ impl FormatParser for Parser {
         for (key, value) in &root {
             flatten_hjson(value, &join_key("", key), &mut entries);
         }
+        attach_comments(&mut entries, script_comments(s, true), CommentRole::General);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {

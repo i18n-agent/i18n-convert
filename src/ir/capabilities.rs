@@ -33,6 +33,8 @@ pub struct FormatCapabilities {
     pub plain_messages: bool,
     /// Entries that the program no longer uses.
     pub obsolete_entries: bool,
+    /// The same text in several places of a document.
+    pub repeated_texts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

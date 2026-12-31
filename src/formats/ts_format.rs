@@ -1,6 +1,5 @@
 use super::js_format::{
-    add_comments, expand_entries_to_flat, flatten_json_object, group_entries, parse_object_literal,
-    write_value,
+    expand_entries_to_flat, flatten_json_object, group_entries, read_object, write_value,
 };
 use super::*;
 use indexmap::IndexMap;
@@ -81,7 +80,7 @@ impl FormatParser for Parser {
         let export_style = detect_export_style(text);
         let type_annotation = detect_type_annotation(text);
 
-        let json_value = parse_object_literal(text)?;
+        let (json_value, object) = read_object(text)?;
 
         let obj = json_value
             .as_object()
@@ -93,7 +92,11 @@ impl FormatParser for Parser {
 
         let mut entries = group_entries(&flat);
         entries.extend(lists);
-        add_comments(&mut entries, text);
+        attach_comments(
+            &mut entries,
+            script_comments(object, false),
+            CommentRole::Translator,
+        );
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -226,13 +229,13 @@ mod tests {
 
     #[test]
     fn test_clean_object_single_quotes() {
-        let parsed = parse_object_literal("{ greeting: 'Hello' }").unwrap();
+        let parsed = read_object("{ greeting: 'Hello' }").unwrap().0;
         assert_eq!(parsed["greeting"], "Hello");
     }
 
     #[test]
     fn test_clean_object_trailing_comma() {
-        let parsed = parse_object_literal("{ greeting: \"Hello\", }").unwrap();
+        let parsed = read_object("{ greeting: \"Hello\", }").unwrap().0;
         assert_eq!(parsed["greeting"], "Hello");
     }
 }

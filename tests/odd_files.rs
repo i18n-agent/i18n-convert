@@ -917,7 +917,7 @@ fn a_unit_can_name_the_source_language_with_its_region() {
 
 #[test]
 fn a_comment_in_a_script_belongs_to_the_key_below_it() {
-    let object = "{\n  home: {\n    // Of the start page\n    title: \"Home\",\n  },\n  settings: {\n    // Of the settings\n    title: \"Settings\", // not this one\n    // How many\n    items_one: \"{{count}} item\",\n    items_other: \"{{count}} items\",\n    list: [\n      { title: \"a\" },\n      // Of the second\n      { title: \"b\" },\n    ],\n    /**\n     * From Monday\n     */\n    days: [\"Mo\", \"Tu\"],\n    // Far away\n\n    \"it's\": \"x\",\n  },\n}";
+    let object = "{\n  home: {\n    // Of the start page\n    title: \"Home\",\n  },\n  settings: {\n    // Of the settings\n    title: \"Settings\", // The page\n    // How many\n    items_one: \"{{count}} item\",\n    items_other: \"{{count}} items\",\n    list: [\n      { title: \"a\" },\n      // Of the second\n      { title: \"b\" },\n    ],\n    /**\n     * From Monday\n     */\n    days: [\"Mo\", \"Tu\"],\n    // Far away\n\n    \"it's\": \"x\",\n  },\n}";
     for (format, start) in [
         ("typescript", "export default "),
         ("javascript", "module.exports = "),
@@ -928,7 +928,11 @@ fn a_comment_in_a_script_belongs_to_the_key_below_it() {
             comments.map(|c| c.text.as_str()).collect::<Vec<_>>()
         };
         assert_eq!(comment("home.title"), ["Of the start page"], "{format}");
-        assert_eq!(comment("settings.title"), ["Of the settings"], "{format}");
+        assert_eq!(
+            comment("settings.title"),
+            ["Of the settings", "The page"],
+            "{format}"
+        );
         assert_eq!(comment("settings.items"), ["How many"], "{format}");
         assert_eq!(
             comment("settings.list[0].title"),
@@ -974,4 +978,399 @@ fn large_files_do_not_take_minutes() {
     let list = serde_json::json!({ "list": items }).to_string();
     assert_eq!(convert("json", &list, "csv").lines().count(), 20_001);
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+// ─── One text in two places ──────────────────────────────────────────────────
+
+#[test]
+fn a_text_that_two_files_of_a_document_share_stays_in_both() {
+    let file = |name: &str, note: &str, state: &str| {
+        format!(
+            r#"<file original="{name}" source-language="en" target-language="de" datatype="plaintext"><body><trans-unit id="ok"><source>OK</source><target state="{state}">OK</target><note>{note}</note></trans-unit></body></file>"#
+        )
+    };
+    let document = format!(
+        "{XLIFF}{}{}</xliff>",
+        file("Login.strings", "On the button", "translated"),
+        file(
+            "Settings.strings",
+            "In the dialog",
+            "needs-review-translation"
+        )
+    );
+    for format in ["xliff", "xliff2"] {
+        let written = convert("xliff", &document, format);
+        for part in [
+            "Login.strings",
+            "Settings.strings",
+            "On the button",
+            "In the dialog",
+            "needs-review",
+        ] {
+            assert!(written.contains(part), "{part}: {written}");
+        }
+        assert_eq!(convert(format, &written, format), written);
+    }
+    // An app has the text once, with what both files say about it.
+    assert_eq!(
+        convert("xliff", &document, "json"),
+        "{\n  \"ok\": \"OK\"\n}\n"
+    );
+    let android = convert("xliff", &document, "android-xml");
+    assert_eq!(android.matches("<string ").count(), 1, "{android}");
+    assert!(
+        android.contains("On the button") && android.contains("In the dialog"),
+        "{android}"
+    );
+}
+
+#[test]
+fn the_files_of_an_xliff_2_document_need_no_original() {
+    let file = |id: &str, text: &str| {
+        format!(
+            r#"<file id="{id}"><unit id="title"><segment><source>Title</source><target>{text}</target></segment></unit></file>"#
+        )
+    };
+    let document = format!(
+        r#"<xliff xmlns="urn:oasis:names:tc:xliff:document:2.0" version="2.0" srcLang="en" trgLang="de">{}{}</xliff>"#,
+        file("home", "Start"),
+        file("settings", "Einstellungen")
+    );
+    let written = convert("xliff2", &document, "xliff2");
+    for line in [
+        r#"<file id="home">"#,
+        r#"<file id="settings">"#,
+        r#"<unit id="title">"#,
+    ] {
+        assert!(written.contains(line), "{line}: {written}");
+    }
+    assert_eq!(written.matches(r#"<unit id="title">"#).count(), 2);
+    assert_eq!(convert("xliff2", &written, "xliff2"), written);
+    let one = document.replace(&file("settings", "Einstellungen"), "");
+    assert!(convert("xliff2", &one, "xliff2").contains(r#"<file id="home">"#));
+}
+
+#[test]
+fn a_memory_keeps_what_it_knows_about_a_text() {
+    let unit = |attributes: &str, inside: &str| {
+        format!(
+            r#"<tu tuid="a" creationdate="20200101T000000Z" usagecount="3"><prop type="x-context">menu</prop><tuv xml:lang="en"><seg>Save</seg></tuv><tuv xml:lang="de" {attributes}>{inside}<seg>Sichern</seg></tuv></tu>"#
+        )
+    };
+    let file = tmx(&unit(
+        r#"changedate="20210101T000000Z""#,
+        r#"<note>Checked</note><prop type="x-mt-origin">DeepL</prop>"#,
+    ));
+    let written = convert("tmx", &file, "tmx");
+    for part in [
+        r#"creationdate="20200101T000000Z""#,
+        r#"usagecount="3""#,
+        r#"<prop type="x-context">menu</prop>"#,
+        r#"<tuv xml:lang="de" changedate="20210101T000000Z">"#,
+        r#"<prop type="x-mt-origin">DeepL</prop>"#,
+        "<note>Checked</note>",
+    ] {
+        assert!(written.contains(part), "{part}: {written}");
+    }
+    assert_eq!(convert("tmx", &written, "tmx"), written);
+    let told = warnings("tmx", &file, "json");
+    assert!(
+        told.iter().any(|w| w.contains("custom properties")),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_language_that_a_memory_has_no_text_for_is_an_error() {
+    let file = tmx(
+        r#"<tu tuid="a"><tuv xml:lang="en-US"><seg>Color</seg></tuv><tuv xml:lang="de"><seg>Farbe</seg></tuv></tu>"#,
+    );
+    let registry = FormatRegistry::new();
+    let parser = &registry.get("tmx").unwrap().parser;
+    let read = |locale: &str| parser.parse_locale(file.as_bytes(), locale);
+    let error = read("en-AU").unwrap_err().to_string();
+    assert!(error.contains("no en-AU in this file"), "{error}");
+    assert_eq!(texts(&read("en_us").unwrap()), ["Color"]);
+}
+
+// ─── Lists of several entries ────────────────────────────────────────────────
+
+#[test]
+fn a_list_has_what_is_known_about_all_its_items() {
+    let properties = "# Shown first\nsteps[0]=Open\n# The verb\nsteps[1]=Record\n";
+    let android = convert("java-properties", properties, "android-xml");
+    assert!(
+        android.contains("Shown first") && android.contains("The verb"),
+        "{android}"
+    );
+}
+
+#[test]
+fn a_list_is_translated_if_any_item_is() {
+    let po = |first: &str, second: &str| {
+        format!("msgid \"\"\nmsgstr \"Language: de\\n\"\n\n{first}\n\n{second}\n")
+    };
+    let item = |i: usize, source: &str, text: &str, flags: &str| {
+        format!("{flags}msgctxt \"days[{i}]\"\nmsgid \"{source}\"\nmsgstr \"{text}\"")
+    };
+    let keyed = |po: String| po.replace("Language: de\\n", "Language: de\\nX-Keys: msgctxt\\n");
+    // A fuzzy text is not one to show, wherever it is in the list.
+    for (first, second, shown) in [
+        ("#, fuzzy\n", "", ["Monday", "Dienstag"]),
+        ("", "#, fuzzy\n", ["Montag", "Tuesday"]),
+    ] {
+        let file = keyed(po(
+            &item(0, "Monday", "Montag", first),
+            &item(1, "Tuesday", "Dienstag", second),
+        ));
+        let android = convert("po", &file, "android-xml");
+        for text in shown {
+            assert!(
+                android.contains(&format!("<item>{text}</item>")),
+                "{android}"
+            );
+        }
+        let told = warnings("po", &file, "android-xml");
+        assert!(told[0].starts_with("1 items of lists"), "{told:?}");
+    }
+    // A name is no text. Without a source text, there is nothing to fill the gap.
+    let names = po(
+        "msgid \"tips[0]\"\nmsgstr \"Eins\"",
+        "msgid \"tips[1]\"\nmsgstr \"\"",
+    );
+    let android = convert("po", &names, "android-xml");
+    assert!(!android.contains("tips"), "{android}");
+    let told = warnings("po", &names, "android-xml");
+    assert!(
+        told[0].contains("not translated and will be left out"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_list_can_refer_to_texts_in_other_files() {
+    let android = r#"<resources><string name="ok">OK</string><string-array name="b"><item>@string/ok</item><item>@string/cancel_from_library</item></string-array></resources>"#;
+    let told = warnings("android-xml", android, "po");
+    assert!(
+        told.iter()
+            .any(|w| w.contains("@string/cancel_from_library")),
+        "{told:?}"
+    );
+    assert!(convert("android-xml", android, "po").contains("msgstr \"OK\""));
+}
+
+// ─── gettext ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_previous_plural_and_context_stay_apart() {
+    let previous = "#| msgctxt \"old menu\"\n#| msgid \"\"\n#| \"one \"\n#| \"file\"\n#| msgid_plural \"\"\n#| \"many \"\n#| \"files\"\n";
+    let po = format!("msgid \"\"\nmsgstr \"\"\n\"Language: de\\n\"\n\"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n\n#, fuzzy\n{previous}msgid \"a file\"\nmsgid_plural \"files\"\nmsgstr[0] \"Datei\"\nmsgstr[1] \"Dateien\"\n");
+    let written = convert("po", &po, "po");
+    for line in [
+        "#| msgctxt \"old menu\"",
+        "#| msgid \"one file\"",
+        "#| msgid_plural \"many files\"",
+    ] {
+        assert!(written.contains(line), "{line}: {written}");
+    }
+    assert_eq!(convert("po", &written, "po"), written);
+    let told = warnings("po", &po, "xliff");
+    assert!(!told.iter().any(|w| w.contains("properties")), "{told:?}");
+}
+
+#[test]
+fn qt_messages_are_found_by_their_id() {
+    let message = |id: &str, source: &str, text: &str| {
+        format!(
+            r#"<message id="{id}"><source>{source}</source><translation>{text}</translation></message>"#
+        )
+    };
+    let ts = qt(&(message("app-title", "", "Titre") + &message("menu.open", "Open", "Ouvrir")));
+    let po = convert("qt", &ts, "po");
+    for entry in [
+        "msgctxt \"app-title\"\nmsgid \"\"\nmsgstr \"Titre\"",
+        "msgctxt \"menu.open\"\nmsgid \"Open\"\nmsgstr \"Ouvrir\"",
+    ] {
+        assert!(po.contains(entry), "{po}");
+    }
+    let back = convert("po", &po, "qt");
+    assert!(
+        back.contains(r#"<message id="app-title">"#)
+            && back.contains(r#"<message id="menu.open">"#),
+        "{back}"
+    );
+    let told = warnings("qt", &ts, "po");
+    assert!(!told.iter().any(|w| w.contains("name")), "{told:?}");
+}
+
+#[test]
+fn the_ids_of_xliff_units_survive_gettext() {
+    let units = |id: &str| {
+        xliff(&format!(
+            r#"<trans-unit id="{id}"><source>Save</source><target>Sichern</target><note>Button</note></trans-unit>"#
+        ))
+    };
+    let po = convert("xliff", &units("a1b2"), "po");
+    // gettext still finds the text by its source text.
+    assert!(
+        po.contains("#. id: a1b2\nmsgid \"Save\"\nmsgstr \"Sichern\""),
+        "{po}"
+    );
+    assert_eq!(convert("po", &po, "po"), po);
+    let back = convert("po", &po, "xliff");
+    assert!(back.contains(r#"<trans-unit id="a1b2""#), "{back}");
+    assert!(!back.contains("id: a1b2"), "{back}");
+    let plain = convert("xliff", &units("Save"), "po");
+    assert!(
+        !plain.contains("id:") && !plain.contains("X-Keys"),
+        "{plain}"
+    );
+    // In other files, such a comment is one of the developer.
+    let other =
+        "msgid \"\"\nmsgstr \"Language: de\\n\"\n\n#. id: 5\nmsgid \"Save\"\nmsgstr \"Sichern\"\n";
+    assert_eq!(
+        convert("po", other, "json"),
+        "{\n  \"Save\": \"Sichern\"\n}\n"
+    );
+}
+
+#[test]
+fn three_forms_without_a_language_are_a_guess() {
+    let po = |header: &str| {
+        format!("msgid \"\"\nmsgstr \"MIME-Version: 1.0\\n{header}\"\n\nmsgid \"file\"\nmsgid_plural \"files\"\nmsgstr[0] \"a\"\nmsgstr[1] \"b\"\nmsgstr[2] \"c\"\n")
+    };
+    let is_told = |header: &str| {
+        let told = warnings("po", &po(header), "i18next");
+        told.iter().any(|w| w.contains("does not say its language"))
+    };
+    assert!(is_told(""));
+    assert!(!is_told("Language: ru\\n"));
+    assert!(!is_told("Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\\n"));
+    let po = po("");
+    assert!(warnings("po", &po, "po").is_empty());
+}
+
+// ─── Apple ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_number_of_a_stringsdict_plural_can_be_in_no_form() {
+    // Foundation shows "Ann and others liked it" for "Ann" and 5.
+    let string = |text: &str| format!("<string>{text}</string>");
+    let file = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>liked_by</key><dict><key>NSStringLocalizedFormatKey</key>{}<key>others</key><dict><key>NSStringFormatSpecTypeKey</key>{}<key>NSStringFormatValueTypeKey</key>{}<key>one</key>{}<key>other</key>{}</dict></dict></dict></plist>"#,
+        string("%2$#@others@"),
+        string("NSStringPluralRuleType"),
+        string("lu"),
+        string("%1$@ liked it"),
+        string("%1$@ and others liked it")
+    );
+    let written = convert("stringsdict", &file, "stringsdict");
+    assert!(
+        written.contains("<string>%2$#@liked_by@</string>"),
+        "{written}"
+    );
+    assert!(written.contains("<string>lu</string>"), "{written}");
+}
+
+#[test]
+fn a_count_is_a_whole_number() {
+    let android = r#"<resources><plurals name="upload"><item quantity="one">%1$.1f MB in %2$d file</item><item quantity="other">%1$.1f MB in %2$d files</item></plurals></resources>"#;
+    let written = convert("android-xml", android, "stringsdict");
+    assert!(
+        written.contains("<string>%2$#@upload@</string>"),
+        "{written}"
+    );
+    assert!(written.contains("<string>d</string>"), "{written}");
+}
+
+// ─── Names and texts that a build refuses ────────────────────────────────────
+
+#[test]
+fn android_names_are_names_in_java_as_well() {
+    let json = r#"{"class": "a", "continue": "b", "classes": "c"}"#;
+    let told = warnings("json", json, "android-xml");
+    assert!(
+        told[0].starts_with("2 entries have names Android does not accept"),
+        "{told:?}"
+    );
+    // The code has one name for all of these, and finds one text.
+    let json = r#"{"save_all": "a", "save-all": "b", "save.all": "c", "save": "d"}"#;
+    let told = warnings("json", json, "android-xml");
+    assert!(
+        told[0].starts_with("3 entries have the same name"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_percent_sign_is_not_always_a_placeholder() {
+    // Lint reads `% a` as one and ends the build.
+    let json = r#"{"a": "25% aujourd'hui", "b": "50 % de rabais", "c": "%s: 25% aujourd'hui", "d": "100%"}"#;
+    let android = convert("json", json, "android-xml");
+    let is_plain = |name: &str| android.contains(&format!("name=\"{name}\" formatted=\"false\""));
+    assert_eq!(
+        ["a", "b", "c", "d"].map(is_plain),
+        [true, true, true, false],
+        "{android}"
+    );
+}
+
+#[test]
+fn a_resx_text_can_say_that_it_is_one() {
+    let resx = r#"<root><data name="a" type="System.String, mscorlib"><value>Text</value></data><data name="b" type="System.Int32, mscorlib"><value>5</value></data></root>"#;
+    assert_eq!(convert("resx", resx, "json"), "{\n  \"a\": \"Text\"\n}\n");
+}
+
+// ─── INI and scripts ─────────────────────────────────────────────────────────
+
+#[test]
+fn an_ini_file_is_read_as_its_program_does() {
+    let json = |ini: &str| {
+        let json = convert("ini", ini, "json");
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+    // `:` is a separator as well, and a text can have `=` in it.
+    assert_eq!(
+        json("[a]\nsum: 1 + 1 = 2\nmenu:file = File\n"),
+        serde_json::json!({"a": {"sum": "1 + 1 = 2", "menu:file": "File"}})
+    );
+    // Python writes the next line of a text further in.
+    assert_eq!(
+        json("[a]\nlong = one\n  two\n  = three\nnext = x\n"),
+        serde_json::json!({"a": {"long": "one\ntwo\n= three", "next": "x"}})
+    );
+    // Joomla and PHP have every text in quotes.
+    let quoted = "SAVE=\"Save\"\nSAY=\"Say \\\"hi\\\"\"\nEMPTY=\"\"\n";
+    assert_eq!(
+        json(quoted),
+        serde_json::json!({"SAVE": "Save", "SAY": "Say \"hi\"", "EMPTY": ""})
+    );
+    assert_eq!(convert("ini", quoted, "ini"), quoted);
+    let error = try_read("ini", "[a]\nkey = x\nno separator\n").unwrap_err();
+    assert!(error.to_string().contains("line 3"), "{error}");
+}
+
+#[test]
+fn a_script_is_read_from_what_it_exports() {
+    let json = |format: &str, script: &str| convert(format, script, "json");
+    for (format, script) in [
+        ("javascript", "const extra = {};\nexport default { a: 'x' };"),
+        ("javascript", "const extra = { b: 1 };\nconst texts = { a: 'x' };\nmodule.exports = texts;"),
+        ("typescript", "import { M } from './m';\ninterface T { b: string }\nconst texts: M = { a: 'x' };\nexport default texts;"),
+        ("typescript", "import { M } from './m';\nexport const texts: M = { a: 'x' } as const;"),
+        ("typescript", "export default defineMessages({ a: 'x' });"),
+        ("javascript", "// { b: 1 }\nexports.texts = { a: 'x' };"),
+    ] {
+        assert_eq!(json(format, script), "{\n  \"a\": \"x\"\n}\n", "{script}");
+    }
+    let two = "export const en = { a: 'x' };\nexport const de = { a: 'y' };\n";
+    let error = try_read("typescript", two).unwrap_err().to_string();
+    assert!(error.contains("en, de"), "{error}");
+}
+
+#[test]
+fn neon_lists_on_one_line_are_no_texts() {
+    for value in ["[One, Two]", "{a: b}"] {
+        assert!(try_read("neon", &format!("items: {value}\n")).is_err());
+    }
 }

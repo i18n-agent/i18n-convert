@@ -185,6 +185,7 @@ fn write_simple_entries() {
                 section: Some("general".to_string()),
                 delimiter: Some('='),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         },
@@ -198,6 +199,7 @@ fn write_simple_entries() {
                 section: Some("general".to_string()),
                 delimiter: Some('='),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         },
@@ -237,6 +239,7 @@ fn write_plural_entries() {
                 section: Some("messages".to_string()),
                 delimiter: Some('='),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         },

@@ -111,54 +111,12 @@ fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
 
         let ch = *chars.peek().expect("checked is_none above");
 
-        // Block comment: /* ... */
         if ch == '/' {
             if has_blank_line {
                 comments.clear();
             }
-            chars.next();
-            match chars.peek() {
-                Some(&'*') => {
-                    chars.next(); // consume '*'
-                    let mut comment_text = String::new();
-                    let mut found_end = false;
-                    while let Some(c) = chars.next() {
-                        if c == '*' {
-                            if let Some(&'/') = chars.peek() {
-                                chars.next(); // consume '/'
-                                found_end = true;
-                                break;
-                            } else {
-                                comment_text.push(c);
-                            }
-                        } else {
-                            comment_text.push(c);
-                        }
-                    }
-                    if !found_end {
-                        return Err(ParseError::InvalidFormat(
-                            "Unterminated block comment".to_string(),
-                        ));
-                    }
-                    comments.push(comment(&comment_text));
-                    continue;
-                }
-                Some(&'/') => {
-                    // Single-line comment: // ...
-                    chars.next(); // consume second '/'
-                    let mut comment_text = String::new();
-                    while let Some(c) = chars.next_if(|c| *c != '\n') {
-                        comment_text.push(c);
-                    }
-                    comments.push(comment(&comment_text));
-                    continue;
-                }
-                _ => {
-                    return Err(ParseError::InvalidFormat(
-                        "Unexpected '/' not followed by '*' or '/'".to_string(),
-                    ));
-                }
-            }
+            comments.push(comment(&read_comment(&mut chars)?));
+            continue;
         }
 
         // Key-value pair: "key" = "value";
@@ -184,6 +142,12 @@ fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
             }
         }
 
+        // A comment on the same line is about this text.
+        while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+        if chars.peek() == Some(&'/') {
+            comments.push(comment(&read_comment(&mut chars)?));
+        }
+
         let entry = I18nEntry {
             key: key.clone(),
             value: EntryValue::Simple(value),
@@ -203,6 +167,26 @@ fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
         },
         entries,
     })
+}
+
+/// Read `/* ... */` or `// ...` without its markers.
+fn read_comment(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<String, ParseError> {
+    chars.next();
+    match chars.next() {
+        Some('*') => {
+            let mut text = String::new();
+            while !text.ends_with("*/") {
+                text.push(chars.next().ok_or_else(|| {
+                    ParseError::InvalidFormat("Unterminated block comment".to_string())
+                })?);
+            }
+            Ok(text.trim_end_matches("*/").to_string())
+        }
+        Some('/') => Ok(std::iter::from_fn(|| chars.next_if(|c| *c != '\n')).collect()),
+        _ => Err(ParseError::InvalidFormat(
+            "Unexpected '/' not followed by '*' or '/'".to_string(),
+        )),
+    }
 }
 
 /// Read a key or a value. One word needs no quotes, as in `CFBundleName = "x";`.

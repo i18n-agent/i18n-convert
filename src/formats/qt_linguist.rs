@@ -615,6 +615,7 @@ impl FormatWriter for Writer {
     }
 
     fn keeps_data_of(&self, source: FormatId) -> bool {
+        // Qt numbers its plural forms as well.
         source == FormatId::QtLinguist
     }
 
@@ -714,7 +715,7 @@ impl Writer {
         });
         let id = match is_qt {
             true => ext.and_then(|ext| ext.id.as_ref()),
-            false => Some(&entry.key).filter(|_| !is_default && !entry.obsolete),
+            false => (!is_default && !entry.obsolete).then_some(&entry.key),
         };
         if let Some(id) = id {
             push_text_attr(&mut msg_start, "id", id);

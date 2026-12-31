@@ -145,8 +145,11 @@ fn parse_empty_input() {
 fn parse_heading_only_no_content() {
     let parser = Parser;
     let resource = parser.parse(b"# Title\n").expect("should parse");
-    // A heading with no content should not produce an entry
-    assert!(resource.entries.is_empty());
+    // The heading is a text.
+    assert_eq!(
+        resource.entries["title"].value,
+        EntryValue::Simple("# Title".to_string())
+    );
 }
 
 #[test]
@@ -159,7 +162,7 @@ fn parse_heading_with_content() {
     let entry = resource.entries.get("title").expect("title should exist");
     assert_eq!(
         entry.value,
-        EntryValue::Simple("Some content here.".to_string())
+        EntryValue::Simple("# Title\n\nSome content here.".to_string())
     );
 }
 
@@ -408,7 +411,10 @@ fn roundtrip_programmatic() {
         let reparsed_entry = reparsed.entries.get(key).expect("key should exist");
         match (&original.value, &reparsed_entry.value) {
             (EntryValue::Simple(a), EntryValue::Simple(b)) => {
-                assert_eq!(a.trim(), b.trim(), "Value mismatch for key '{key}'");
+                // The heading that was made from the key is a text now.
+                let (heading, text) = b.split_once("\n\n").unwrap();
+                assert!(heading.starts_with('#'), "{heading}");
+                assert_eq!(a.trim(), text.trim(), "Value mismatch for key '{key}'");
             }
             _ => {
                 assert_eq!(original.value, reparsed_entry.value);
@@ -432,4 +438,107 @@ fn capabilities_are_correct() {
     assert!(caps.nested_keys);
     assert!(caps.inline_markup);
     assert!(caps.custom_properties);
+}
+
+// ---------------------------------------------------------------------------
+// Every text of a document
+// ---------------------------------------------------------------------------
+
+const GUIDE: &str = r#"---
+title: "Setup guide"
+locale: en
+---
+
+Read this first, it's short.
+
+# Getting Started (v2)
+
+Welcome to *the app*.
+  Two spaces, and a break:  
+next line
+
+## How do I reset my password?
+Click "Forgot".
+
+```sh
+# install it
+npm i app
+
+
+# run it
+```
+
+    # indented code
+
+~~~
+## not a heading
+~~~
+
+## Example
+
+One
+
+## Example
+
+One
+
+## 🎉
+
+Done
+
+## FAQ
+"#;
+
+fn through(format: &str, document: &str) -> (Vec<String>, String) {
+    let registry = i18n_convert::formats::FormatRegistry::new();
+    let document = document.as_bytes();
+    let markdown = registry.get("markdown").unwrap();
+    let other = registry.get(format).unwrap();
+    let resource = markdown.parser.parse(document).unwrap();
+    let told = i18n_convert::convert::check_conversion(&resource, other.writer.as_ref());
+    let resource = i18n_convert::convert::prepare(resource, other.writer.as_ref());
+    let written = other.writer.write(&resource).unwrap();
+    let resource = match other.parser.parse_locale(&written, "en") {
+        Ok(resource) => resource,
+        Err(e) => panic!("{format}: {e}"),
+    };
+    let resource = i18n_convert::convert::prepare(resource, markdown.writer.as_ref());
+    let back = markdown.writer.write(&resource).unwrap();
+    let told = told.into_iter().map(|w| w.message).collect();
+    (told, String::from_utf8(back).unwrap())
+}
+
+#[test]
+fn a_document_comes_back_from_other_formats() {
+    // In these the entries have an order, which JSON does not have.
+    for format in ["markdown", "po", "xliff", "xliff2", "csv", "excel"] {
+        let (told, back) = through(format, GUIDE);
+        assert_eq!(back, GUIDE, "{format}");
+        assert!(told.is_empty(), "{format}: {told:?}");
+    }
+}
+
+#[test]
+fn a_document_without_headings_is_a_text() {
+    let document = "Just one paragraph.\n\nAnd another.\n";
+    let (_, back) = through("json", document);
+    assert_eq!(back, document);
+    let resource = Parser.parse(document.as_bytes()).unwrap();
+    assert_eq!(resource.entries.len(), 1);
+}
+
+#[test]
+fn a_name_that_no_heading_can_keep_is_told() {
+    let registry = i18n_convert::formats::FormatRegistry::new();
+    let json = registry.get("json").unwrap();
+    let markdown = registry.get("markdown").unwrap().writer.as_ref();
+    let told = |file: &[u8]| {
+        let resource = json.parser.parse(file).unwrap();
+        i18n_convert::convert::check_conversion(&resource, markdown).len()
+    };
+    assert_eq!(
+        told(br#"{"getting-started": "x", "faq": {"billing": "y"}}"#),
+        0
+    );
+    assert_eq!(told(br#"{"saveButton": "x", "faq_2": "y"}"#), 1);
 }

@@ -90,83 +90,6 @@ fn extract_placeholders(text: &str) -> Vec<Placeholder> {
 }
 
 // ---------------------------------------------------------------------------
-// Comment extraction
-// ---------------------------------------------------------------------------
-
-/// Extract comments from the raw YAML text and associate them with keys.
-/// Returns a map from line number of a key to the comment lines preceding it.
-fn extract_comments_from_text(text: &str) -> IndexMap<usize, Vec<String>> {
-    let mut result = IndexMap::new();
-    let mut pending_comments = Vec::new();
-
-    for (line_num, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if let Some(stripped) = trimmed.strip_prefix('#') {
-            let comment_text = stripped.trim_start().to_string();
-            pending_comments.push(comment_text);
-        } else if trimmed.is_empty() {
-            // Blank lines reset pending comments
-            pending_comments.clear();
-        } else if !pending_comments.is_empty() {
-            // Non-comment, non-blank line: associate pending comments
-            result.insert(line_num, std::mem::take(&mut pending_comments));
-        }
-    }
-
-    result
-}
-
-/// Build a map from the full key to comment lines by matching key positions
-/// in the YAML text.
-fn map_comments_to_keys(text: &str) -> IndexMap<String, Vec<String>> {
-    let line_comments = extract_comments_from_text(text);
-    let mut key_comments: IndexMap<String, Vec<String>> = IndexMap::new();
-
-    // Build a mapping from line number to the full dot-path key at that line
-    let mut current_path: Vec<(usize, String)> = Vec::new(); // (indent_level, key_part)
-
-    for (line_num, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        // Calculate indentation
-        let indent = line.len() - line.trim_start().len();
-
-        // Extract the key from this line
-        if let Some(colon_pos) = trimmed.find(':') {
-            let key_part = trimmed[..colon_pos].trim().trim_matches(['"', '\'']);
-            if key_part.is_empty() {
-                continue;
-            }
-
-            // Pop path components that are at the same or deeper indentation
-            while let Some(&(prev_indent, _)) = current_path.last() {
-                if prev_indent >= indent {
-                    current_path.pop();
-                } else {
-                    break;
-                }
-            }
-
-            current_path.push((indent, key_part.to_string()));
-
-            // Build the full key path
-            let add = |group: String, (_, name): &(usize, String)| join_key(&group, name);
-            let full_key = current_path.iter().fold(String::new(), add);
-
-            // Check if this line has associated comments
-            if let Some(comments) = line_comments.get(&line_num) {
-                key_comments.insert(full_key, comments.clone());
-            }
-        }
-    }
-
-    key_comments
-}
-
-// ---------------------------------------------------------------------------
 // Flatten YAML to IR entries
 // ---------------------------------------------------------------------------
 
@@ -175,7 +98,6 @@ fn flatten_yaml(
     mapping: &serde_yaml::Mapping,
     prefix: &str,
     entries: &mut IndexMap<String, I18nEntry>,
-    key_comments: &IndexMap<String, Vec<String>>,
 ) {
     for (key, value) in mapping {
         let Some(key_str) = yaml_key(key) else {
@@ -212,38 +134,33 @@ fn flatten_yaml(
                     let mut seen = std::collections::HashSet::new();
                     all_placeholders.retain(|p| seen.insert(p.name.clone()));
 
-                    let comments = build_comments_for_key(&full_key, key_comments);
-
                     entries.insert(
                         full_key.clone(),
                         I18nEntry {
                             key: full_key,
                             value: EntryValue::Plural(plural_set),
                             placeholders: all_placeholders,
-                            comments,
                             ..Default::default()
                         },
                     );
                 } else {
                     // Recurse into nested mapping
-                    flatten_yaml(child_map, &full_key, entries, key_comments);
+                    flatten_yaml(child_map, &full_key, entries);
                 }
             }
             // A list of more than texts: each item gets a key of its own.
             serde_yaml::Value::Sequence(seq) if !seq.iter().all(is_leaf_value) => {
                 let items = seq.iter().enumerate();
                 let group = items.map(|(i, item)| (position_name(i).into(), item.clone()));
-                flatten_yaml(&group.collect(), &full_key, entries, key_comments);
+                flatten_yaml(&group.collect(), &full_key, entries);
             }
             serde_yaml::Value::Sequence(seq) => {
                 let items: Vec<String> = seq.iter().map(value_to_string).collect();
-                let comments = build_comments_for_key(&full_key, key_comments);
                 entries.insert(
                     full_key.clone(),
                     I18nEntry {
                         key: full_key,
                         value: EntryValue::Array(items),
-                        comments,
                         ..Default::default()
                     },
                 );
@@ -251,38 +168,18 @@ fn flatten_yaml(
             _ => {
                 let text = value_to_string(value);
                 let placeholders = extract_placeholders(&text);
-                let comments = build_comments_for_key(&full_key, key_comments);
                 entries.insert(
                     full_key.clone(),
                     I18nEntry {
                         key: full_key,
                         value: EntryValue::Simple(text),
                         placeholders,
-                        comments,
                         ..Default::default()
                     },
                 );
             }
         }
     }
-}
-
-fn build_comments_for_key(key: &str, key_comments: &IndexMap<String, Vec<String>>) -> Vec<Comment> {
-    key_comments
-        .get(key)
-        .map(|texts| {
-            texts
-                .iter()
-                .filter(|t| !t.is_empty())
-                .map(|t| Comment {
-                    text: t.clone(),
-                    role: CommentRole::General,
-                    priority: None,
-                    annotates: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -318,8 +215,6 @@ fn group_plural_suffix_keys(entries: IndexMap<String, I18nEntry>) -> IndexMap<St
 
         let mut ps = PluralSet::default();
         let mut all_placeholders = Vec::new();
-        let mut first_comments = Vec::new();
-        let mut first = true;
 
         for (category, &idx) in category_map {
             let key = &keys[idx];
@@ -333,11 +228,6 @@ fn group_plural_suffix_keys(entries: IndexMap<String, I18nEntry>) -> IndexMap<St
 
                 let mut phs = extract_placeholders(&val);
                 all_placeholders.append(&mut phs);
-
-                if first && !entry.comments.is_empty() {
-                    first_comments = entry.comments.clone();
-                    first = false;
-                }
 
                 match category.as_str() {
                     "zero" => ps.zero = Some(val),
@@ -361,7 +251,6 @@ fn group_plural_suffix_keys(entries: IndexMap<String, I18nEntry>) -> IndexMap<St
                 key: base_key.clone(),
                 value: EntryValue::Plural(ps),
                 placeholders: all_placeholders,
-                comments: first_comments,
                 ..Default::default()
             },
         );
@@ -575,14 +464,12 @@ impl FormatParser for Parser {
             .as_mapping()
             .ok_or_else(|| ParseError::Yaml("Expected a YAML mapping at root".to_string()))?;
 
-        // Extract comments from raw text
-        let key_comments = map_comments_to_keys(text);
-
         let mut entries = IndexMap::new();
-        flatten_yaml(root_mapping, "", &mut entries, &key_comments);
+        flatten_yaml(root_mapping, "", &mut entries);
 
         // Group plural suffix keys (items_one, items_other) into PluralSet entries
-        let entries = group_plural_suffix_keys(entries);
+        let mut entries = group_plural_suffix_keys(entries);
+        attach_comments(&mut entries, yaml_comments(text), CommentRole::General);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {

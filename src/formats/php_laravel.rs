@@ -144,11 +144,15 @@ fn parse_php_string(
     }
 }
 
-/// Try to consume and return a comment (// or /* */) at the current position.
+/// Try to consume and return a comment (//, # or /* */) at the current position.
 /// Returns None if the next character is not the start of a comment.
 fn try_parse_comment(
     chars: &mut std::iter::Peekable<std::str::Chars>,
 ) -> Result<Option<String>, ParseError> {
+    if chars.next_if_eq(&'#').is_some() {
+        let text: String = std::iter::from_fn(|| chars.next_if(|c| *c != '\n')).collect();
+        return Ok(Some(text.trim().to_string()));
+    }
     if chars.peek() != Some(&'/') {
         return Ok(None);
     }
@@ -266,7 +270,7 @@ fn parse_php_array_contents(
                 chars.next(); // consume closing bracket/paren
                 return Ok(tokens);
             }
-            Some(&'/') => {
+            Some(&('/' | '#')) => {
                 if let Some(comment) = try_parse_comment(chars)? {
                     let above = pending_comment.take().filter(|_| !has_blank_line);
                     let above = above.map_or(String::new(), |above| above + "\n");
@@ -294,7 +298,16 @@ fn parse_php_array_contents(
                         (position_name(next_position - 1), value)
                     }
                 };
-                let comment = pending_comment.take();
+                // The comma can be in front of a comment on the same line, or behind it.
+                let mut comment = pending_comment.take();
+                for _ in 0..2 {
+                    while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+                    if let Some(beside) = try_parse_comment(chars)? {
+                        let above = comment.map_or(String::new(), |above| above + "\n");
+                        comment = Some(above + &beside);
+                    }
+                    chars.next_if_eq(&',');
+                }
                 tokens.push(match value {
                     PhpValue::Text(value) => PhpToken::Entry {
                         key,
@@ -308,11 +321,11 @@ fn parse_php_array_contents(
                     },
                 });
 
-                skip_space(chars);
-
-                // Optional trailing comma
-                if chars.peek() == Some(&',') {
-                    chars.next();
+                // A comma on the next line
+                let mut ahead = chars.clone();
+                skip_space(&mut ahead);
+                if ahead.next_if_eq(&',').is_some() {
+                    *chars = ahead;
                 }
             }
         }
@@ -376,10 +389,12 @@ fn flatten_tokens(tokens: &[PhpToken], prefix: &str, entries: &mut IndexMap<Stri
                     );
                     continue;
                 }
-                // If there's a comment on the nested array itself, we attach it
-                // to the first entry inside (if any).
-                let _ = comment; // Comments on groups are not directly representable in flat IR
+                let first = entries.len();
                 flatten_tokens(nested, &new_prefix, entries);
+                // What is about the group goes to its first text.
+                if let (Some(text), Some((_, entry))) = (comment, entries.get_index_mut(first)) {
+                    entry.comments.insert(0, php_comment(text));
+                }
             }
         }
     }

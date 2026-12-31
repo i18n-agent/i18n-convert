@@ -247,13 +247,15 @@ fn entry_value_to_yaml(value: &EntryValue) -> serde_yaml::Value {
     }
 }
 
+/// Whether a line of YAML is at the start of a group that is in no other one
+fn is_outer_name(line: &&str) -> bool {
+    let is_mark = ["---", "..."].contains(&line.trim_end());
+    !line.trim_end().is_empty() && !line.starts_with([' ', '\t', '#', '%']) && !is_mark
+}
+
 /// Whether all texts are in one group with the name of a language.
 pub(super) fn is_rails(text: &str) -> bool {
-    let is_name = |line: &&str| {
-        let is_mark = ["---", "..."].contains(&line.trim_end());
-        !line.is_empty() && !line.starts_with([' ', '\t', '#', '%']) && !is_mark
-    };
-    let mut names = text.lines().filter(is_name);
+    let mut names = text.lines().filter(is_outer_name);
     let Some((name, rest)) = names.next().and_then(|line| line.split_once(':')) else {
         return false;
     };
@@ -305,6 +307,12 @@ impl FormatParser for Parser {
 
         let mut entries = IndexMap::new();
         flatten_yaml(translations_mapping, "", &mut entries);
+        // What is above the language is about the file.
+        let mut lines = text.split_inclusive('\n');
+        if lines.any(|line| is_outer_name(&line)) {
+            let texts: String = lines.collect();
+            attach_comments(&mut entries, yaml_comments(&texts), CommentRole::General);
+        }
 
         Ok(I18nResource {
             metadata: ResourceMetadata {

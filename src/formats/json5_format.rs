@@ -30,6 +30,11 @@ impl FormatParser for Parser {
 
         let mut entries = IndexMap::new();
         flatten_json5_object(obj, "", &mut entries);
+        attach_comments(
+            &mut entries,
+            script_comments(s, false),
+            CommentRole::General,
+        );
 
         Ok(I18nResource {
             metadata: ResourceMetadata {

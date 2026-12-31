@@ -228,7 +228,12 @@ impl FormatParser for Parser {
                                     // its controls (">>button1.Name") here too.
                                     let is_typed =
                                         data.type_name.is_some() || data.mimetype.is_some();
-                                    let is_text = !is_typed && !data.name.starts_with(">>");
+                                    let is_string = |kind: &String| {
+                                        kind.split(',').next() == Some("System.String")
+                                    };
+                                    let is_string = data.type_name.as_ref().is_some_and(is_string);
+                                    let is_text =
+                                        (!is_typed || is_string) && !data.name.starts_with(">>");
                                     let format_ext = if is_typed {
                                         Some(FormatExtension::Resx(ResxExt {
                                             type_name: data.type_name,

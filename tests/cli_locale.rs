@@ -172,6 +172,9 @@ fn the_name_of_a_file_tells_its_language() {
         ("Errors_de.properties", "de"),
         ("it.json", "it"),
         ("i18n/ml/app.json", "ml"),
+        // i18next has a file for each part of the program.
+        ("locales/de/hr.json", "de"),
+        ("locales/de/common.fr.json", "de"),
         ("app.pt-BR.json", "pt-BR"),
         ("locales/fr/app.json", "fr"),
         ("strings_zh_Hant.json", "zh_Hant"),

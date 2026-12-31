@@ -201,6 +201,7 @@ impl FormatParser for Parser {
             alternatives: true,
             source_references: false,
             custom_properties: false,
+            repeated_texts: true,
             ..Default::default()
         }
     }

@@ -117,7 +117,8 @@ Use `--force` to skip prompts, or `--dry-run` to see warnings without writing. A
 PO and Qt number their plural forms, and the language decides which number is which. The converter takes it from the file, or from its name or folder (`de.json`, `messages_pt_BR.properties`, `values-ar/strings.xml`, `de.lproj/Localizable.strings`). All six Arabic forms get their place and the header to select them:
 
 ```bash
-i18n-convert values-ar/strings.xml --to po -o ar.po
+$ i18n-convert values-ar/strings.xml --to po -o ar.po
+Language: ar (from the path)
 ```
 
 `--locale` names the language of any other file:
@@ -134,7 +135,7 @@ i18n-convert Localizable.xcstrings --to po --locale de -o de.po
 
 Converting a PO, XLIFF or Qt file to an app format such as Android XML or JSON leaves out the entries that are not translated yet, so the app falls back to the source language. A file without any translation, such as a `.pot`, becomes a file in its source language.
 
-### Text and lists
+### Texts, lists and comments
 
 Every text is written the way the target platform reads it. An apostrophe, which Android XML needs escaped, arrives as an apostrophe:
 
@@ -149,6 +150,10 @@ $ i18n-convert en.json --to android-xml
 A list keeps every text in formats without lists: `sizes` becomes `sizes[0]` and `sizes[1]`, and a list again on the way back, also a `<string-array>` in Android XML.
 
 A key with dots of its own, such as `"Sign in now."` or the flat `"home.title"` of react-intl, stays one key in every nested format. Rails YAML gets groups, which is how `t("home.title")` finds it.
+
+A comment goes with the text it is about: the one beside it or below it, or the first one in the group or list below it. The id of an XLIFF unit is a comment in a PO file, `#. id: greeting`, so each translation finds its unit again on the way back.
+
+A Markdown document becomes one text per section, with its heading. Translate the PO or XLIFF file and convert it back to Markdown, and you have the document in another language.
 
 ### List all formats
 

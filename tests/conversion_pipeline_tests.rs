@@ -187,6 +187,7 @@ fn no_warnings_when_all_features_supported() {
         multiple_languages: true,
         exact_plurals: true,
         obsolete_entries: true,
+        repeated_texts: true,
     };
 
     let warnings = check_data_loss(&resource, &target_caps);

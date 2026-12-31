@@ -1,4 +1,5 @@
 use super::*;
+use toml_edit::{DocumentMut, Item, RawString, Table, Value};
 
 pub struct Parser;
 pub struct Writer;
@@ -30,6 +31,7 @@ impl FormatParser for Parser {
 
         let mut entries = IndexMap::new();
         flatten_toml_table(table, "", &mut entries);
+        attach_comments(&mut entries, toml_comments(s), CommentRole::General);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -60,6 +62,70 @@ impl FormatParser for Parser {
             custom_properties: false,
             nests_keys: true,
             ..Default::default()
+        }
+    }
+}
+
+fn toml_comments(text: &str) -> Vec<(String, String)> {
+    let mut comments = Comments::default();
+    if let Ok(document) = text.parse::<DocumentMut>() {
+        read_comments(document.as_table(), "", &mut comments);
+    }
+    comments.found
+}
+
+/// Read what is around the names and texts of a table.
+fn read_comments(table: &Table, group: &str, comments: &mut Comments) {
+    fn lines(space: Option<&RawString>) -> impl Iterator<Item = &str> {
+        let space = space.and_then(RawString::as_str).unwrap_or_default();
+        space.lines().map(str::trim)
+    }
+    let above = |comments: &mut Comments, space: Option<&RawString>| {
+        for line in lines(space) {
+            match line {
+                "" => comments.blank_line(),
+                _ => comments.add(line),
+            }
+        }
+    };
+    for (name, item) in table {
+        let key = join_key(group, name);
+        let tables: Vec<(String, &Table)> = match item {
+            Item::Table(table) => vec![(key.clone(), table)],
+            Item::ArrayOfTables(tables) => {
+                let tables = tables.iter().enumerate();
+                let key = |i: usize| join_key(&key, &position_name(i));
+                tables.map(|(i, table)| (key(i), table)).collect()
+            }
+            Item::Value(value) => {
+                above(
+                    comments,
+                    table.key(name).and_then(|key| key.leaf_decor().prefix()),
+                );
+                comments.text(&key);
+                let mut inside = vec![value.decor().suffix()];
+                if let Value::Array(items) = value {
+                    for item in items {
+                        inside.extend([item.decor().prefix(), item.decor().suffix()]);
+                    }
+                    inside.push(Some(items.trailing()));
+                }
+                let inside = inside.into_iter().flat_map(lines);
+                for comment in inside.filter(|line| !line.is_empty()) {
+                    comments.add(comment);
+                }
+                comments.next_line();
+                continue;
+            }
+            Item::None => continue,
+        };
+        for (key, table) in tables {
+            above(comments, table.decor().prefix());
+            above(comments, table.decor().suffix());
+            comments.open_group();
+            read_comments(table, &key, comments);
+            comments.close_group();
+            comments.next_line();
         }
     }
 }

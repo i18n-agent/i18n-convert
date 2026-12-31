@@ -54,6 +54,14 @@ pub fn locale_of_path(path: &Path) -> Option<String> {
     let mut folders = path.parent()?.iter().rev().map(|f| f.to_string_lossy());
     let folder = folders.next().unwrap_or_default();
     let stem = path.file_stem()?.to_string_lossy();
+    // `locales/de/hr.json` has German texts about human resources.
+    let is_in_texts = folders
+        .clone()
+        .next()
+        .is_some_and(|parent| has_texts(&parent));
+    if is_in_texts && is_locale_code(&folder) {
+        return Some(folder.into_owned());
+    }
     if is_locale(&stem) || has_texts(&folder) && is_locale_code(&stem) {
         return Some(stem.into_owned());
     }

@@ -18,7 +18,8 @@ struct PoBlock {
     extracted_comments: Vec<String>,
     references: Vec<String>,
     flags: Vec<String>,
-    previous_msgid: Option<String>,
+    /// The `#|` lines: the fields of the entry before its text was changed
+    previous: IndexMap<&'static str, String>,
     msgctxt: Option<String>,
     msgid: String,
     msgid_plural: Option<String>,
@@ -108,6 +109,14 @@ fn extract_keyword_value(line: &str, keyword: &str) -> Option<String> {
     extract_quoted(after)
 }
 
+/// The fields that can be in `#|` lines, and where an entry keeps them. The source
+/// text has a place of its own.
+const PREVIOUS: [(&str, &str); 3] = [
+    ("msgctxt", "previous_msgctxt"),
+    ("msgid_plural", "previous_msgid_plural"),
+    ("msgid", ""),
+];
+
 /// Parse all PO blocks from the content.
 fn parse_blocks(content: &str) -> Result<Vec<PoBlock>, ParseError> {
     let mut blocks: Vec<PoBlock> = Vec::new();
@@ -163,17 +172,18 @@ fn parse_blocks(content: &str) -> Result<Vec<PoBlock>, ParseError> {
                     }
                 }
             } else if let Some(stripped) = trimmed.strip_prefix("#|") {
-                // Previous msgid
                 let rest = stripped.trim();
-                if let Some(val) = extract_keyword_value(rest, "msgid") {
-                    current.previous_msgid = Some(val);
-                } else if let Some(existing) = &current.previous_msgid {
-                    // Multiline continuation of previous msgid
-                    if let Some(val) = extract_quoted(rest) {
-                        let mut combined = existing.clone();
-                        combined.push_str(&val);
-                        current.previous_msgid = Some(combined);
-                    }
+                let field = PREVIOUS.iter().find_map(|(field, _)| {
+                    let value = extract_keyword_value(rest, field)?;
+                    Some((*field, value))
+                });
+                if let Some((field, value)) = field {
+                    current.previous.insert(field, value);
+                } else if let (Some(more), Some((_, value))) =
+                    (extract_quoted(rest), current.previous.last_mut())
+                {
+                    // The next line of the same field
+                    value.push_str(&more);
                 }
             } else if trimmed.starts_with("# ") || trimmed == "#" {
                 // Translator comment
@@ -356,9 +366,12 @@ impl FormatParser for Parser {
     }
 }
 
-/// Says that the context of every entry is its key in the app, because the source
-/// text is not. Written by the writer below.
-const KEYS_HEADER: (&str, &str) = ("X-Keys", "msgctxt");
+/// Says where an entry has its key in the app, because the source text is not the
+/// key: in its context, or in a comment with this mark. Written by the writer below.
+const KEYS_HEADER: &str = "X-Keys";
+const IN_CONTEXT: &str = "msgctxt";
+const IN_COMMENTS: &str = "comments";
+const ID_MARK: &str = "id: ";
 
 /// Read a PO file, in `locale` if the file does not have to tell.
 fn parse_po(content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseError> {
@@ -376,8 +389,7 @@ fn parse_po(content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseE
     // The plural texts in their numbered order, until the header is known
     let mut plurals: Vec<(usize, Vec<String>)> = Vec::new();
 
-    let mut has_keys = false;
-    for block in blocks {
+    for mut block in blocks {
         // Header block: msgid is empty string
         if block.msgid.is_empty() && block.msgctxt.is_none() && !block.obsolete {
             // Without a text, these are the comments at the end of the file.
@@ -399,7 +411,6 @@ fn parse_po(content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseE
                         if key == "Plural-Forms" {
                             plural_forms_header = Some(val.clone());
                         }
-                        has_keys |= (key.as_str(), val.as_str()) == KEYS_HEADER;
                         metadata.headers.insert(key, val);
                     }
                 }
@@ -408,9 +419,15 @@ fn parse_po(content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseE
         }
 
         // Regular entry
+        let keys_are = metadata.headers.get(KEYS_HEADER).map(String::as_str);
+        let has_keys = keys_are == Some(IN_CONTEXT);
+        let is_id =
+            |comment: &String| keys_are == Some(IN_COMMENTS) && comment.starts_with(ID_MARK);
+        let id = block.extracted_comments.iter().position(is_id);
+        let id = id.map(|i| block.extracted_comments.remove(i).split_off(ID_MARK.len()));
         let key = match &block.msgctxt {
             Some(key) if has_keys => key.clone(),
-            _ => make_entry_key(&block.msgctxt, &block.msgid),
+            _ => id.unwrap_or_else(|| make_entry_key(&block.msgctxt, &block.msgid)),
         };
 
         let value = if block.msgid_plural.is_some() {
@@ -428,6 +445,13 @@ fn parse_po(content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseE
         let mut properties = IndexMap::new();
         if let Some(ref plural) = block.msgid_plural {
             properties.insert("msgid_plural".to_string(), plural.clone());
+        }
+        let mut previous = block.previous;
+        let previous_source = previous.shift_remove("msgid");
+        for (field, name) in PREVIOUS {
+            if let Some(value) = previous.shift_remove(field) {
+                properties.insert(name.to_string(), value);
+            }
         }
 
         let mut comments = Vec::new();
@@ -470,7 +494,7 @@ fn parse_po(content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseE
             comments,
             contexts,
             source: Some(block.msgid.clone()),
-            previous_source: block.previous_msgid,
+            previous_source,
             state,
             obsolete: block.obsolete,
             source_references,
@@ -553,26 +577,53 @@ fn numbered_forms(resource: &I18nResource) -> NumberedForms {
     own.unwrap_or_else(|| NumberedForms::write_gettext(locale, plural_sets(resource)))
 }
 
+fn keys_are(resource: &I18nResource) -> Option<&str> {
+    resource
+        .metadata
+        .headers
+        .get(KEYS_HEADER)
+        .map(String::as_str)
+}
+
+/// The entries of an XLIFF file whose ids would be lost. They go into a comment: with
+/// a context, gettext would not find the text.
+fn ids_as_comment<'a>(resource: &'a I18nResource, keys: &HashSet<&str>) -> HashSet<&'a str> {
+    let format = resource.metadata.source_format;
+    let is_id = |entry: &&I18nEntry| {
+        let (context, source) = name_of(entry);
+        let name = make_entry_key(&context.map(Cow::into_owned), source);
+        entry.key != name && !keys.contains(entry.key.as_str())
+    };
+    let has_ids =
+        format == FormatId::Xliff2 || is_xliff1(format) || keys_are(resource) == Some(IN_COMMENTS);
+    let entries = resource
+        .entries
+        .values()
+        .filter(|entry| has_ids && is_id(entry));
+    entries.map(|entry| entry.key.as_str()).collect()
+}
+
 /// The keys to write as the context of their entries. Apple's catalogs have keys
 /// that are not the source text. From other files, only those are needed that
 /// would be the same gettext entry otherwise.
 fn keys_as_context(resource: &I18nResource) -> HashSet<&str> {
-    let has_keys = resource
-        .metadata
-        .headers
-        .get(KEYS_HEADER.0)
-        .is_some_and(|v| v == KEYS_HEADER.1);
+    let has_keys = keys_are(resource) == Some(IN_CONTEXT);
     if resource.metadata.source_format == FormatId::Po && !has_keys {
         return HashSet::new();
     }
     let is_keyed = has_keys || resource.metadata.source_format == FormatId::Xcstrings;
+    // Qt finds some messages by an id.
+    let has_id = |entry: &I18nEntry| match &entry.format_ext {
+        Some(FormatExtension::QtLinguist(ext)) => ext.id.is_some(),
+        _ => false,
+    };
     let mut seen = HashMap::new();
     for entry in resource.entries.values() {
         *seen.entry(name_of(entry)).or_insert(0) += 1;
     }
     let needs_key = |entry: &&I18nEntry| {
         let (context, source) = name_of(entry);
-        let is_used = is_keyed && context.is_none();
+        let is_used = is_keyed && context.is_none() || has_id(entry);
         source != entry.key && (is_used || seen[&(context, source)] > 1)
     };
     let entries = resource.entries.values().filter(needs_key);
@@ -617,16 +668,23 @@ impl FormatWriter for Writer {
         // Write header block
         let is_key = |entry: &I18nEntry| keys.contains(&*entry.key) || name_of(entry).0.is_none();
         let has_keys = !keys.is_empty() && resource.entries.values().all(is_key);
-        write_header(&mut out, resource, &forms, has_keys);
+        let ids = ids_as_comment(resource, &keys);
+        let keys_are = match (has_keys, ids.is_empty()) {
+            (true, true) => Some(IN_CONTEXT),
+            (false, false) => Some(IN_COMMENTS),
+            _ => None,
+        };
+        write_header(&mut out, resource, &forms, keys_are);
 
         // Write entries
         for (_key, entry) in &resource.entries {
-            if is_nameless(entry) {
+            let key = keys.get(entry.key.as_str()).copied();
+            if key.is_none() && is_nameless(entry) {
                 continue;
             }
             out.push('\n');
-            let key = keys.get(entry.key.as_str()).copied();
-            write_entry(&mut out, entry, &forms, key);
+            let id = ids.get(entry.key.as_str()).copied();
+            write_entry(&mut out, entry, &forms, key, id);
         }
 
         Ok(out.into_bytes())
@@ -636,9 +694,16 @@ impl FormatWriter for Writer {
         Parser.capabilities()
     }
 
+    fn keeps_data_of(&self, source: FormatId) -> bool {
+        source == FormatId::Po
+    }
+
     fn content_warnings(&self, resource: &I18nResource) -> Vec<DataLossWarning> {
         let mut warnings = lost_forms(resource, &numbered_forms(resource), "gettext");
-        let is_lost = |entry: &&I18nEntry| is_nameless(entry) && !entry.value.is_empty();
+        let keys = keys_as_context(resource);
+        let is_lost = |entry: &&I18nEntry| {
+            is_nameless(entry) && !entry.value.is_empty() && !keys.contains(&*entry.key)
+        };
         if resource.entries.values().any(|entry| is_lost(&entry)) {
             warnings.push(DataLossWarning {
                 severity: WarningSeverity::Error,
@@ -662,7 +727,12 @@ fn is_nameless(entry: &I18nEntry) -> bool {
 
 /// gettext reads the encoding, the language and the plural rule from the header.
 /// A PO file keeps its own header. Any other source gets these fields.
-fn write_header(out: &mut String, resource: &I18nResource, forms: &NumberedForms, has_keys: bool) {
+fn write_header(
+    out: &mut String,
+    resource: &I18nResource,
+    forms: &NumberedForms,
+    keys_are: Option<&str>,
+) {
     // Write header translator comments from PoExt
     if let Some(FormatExtension::Po(ref ext)) = resource.metadata.format_ext {
         for comment in &ext.translator_comments {
@@ -688,8 +758,8 @@ fn write_header(out: &mut String, resource: &I18nResource, forms: &NumberedForms
     ] {
         headers.entry(name.to_string()).or_insert(value.to_string());
     }
-    if has_keys {
-        headers.insert(KEYS_HEADER.0.to_string(), KEYS_HEADER.1.to_string());
+    if let Some(place) = keys_are {
+        headers.insert(KEYS_HEADER.to_string(), place.to_string());
     }
     if metadata.source_format != FormatId::Po && plural_sets(resource).next().is_some() {
         headers
@@ -701,7 +771,13 @@ fn write_header(out: &mut String, resource: &I18nResource, forms: &NumberedForms
     }
 }
 
-fn write_entry(out: &mut String, entry: &I18nEntry, forms: &NumberedForms, key: Option<&str>) {
+fn write_entry(
+    out: &mut String,
+    entry: &I18nEntry,
+    forms: &NumberedForms,
+    key: Option<&str>,
+    id: Option<&str>,
+) {
     // Write translator comments
     for comment in &entry.comments {
         let marker = match comment.role {
@@ -711,6 +787,10 @@ fn write_entry(out: &mut String, entry: &I18nEntry, forms: &NumberedForms, key: 
         for line in comment_lines(&comment.text) {
             out.push_str(&format!("{marker} {line}\n"));
         }
+    }
+
+    if let Some(id) = id {
+        out.push_str(&format!("#. {ID_MARK}{}\n", xml_key(id)));
     }
 
     // Write source references
@@ -733,10 +813,16 @@ fn write_entry(out: &mut String, entry: &I18nEntry, forms: &NumberedForms, key: 
         out.push_str("#, fuzzy\n");
     }
 
-    // Write previous msgid
-    if let Some(ref prev) = entry.previous_source {
-        let marker = if entry.obsolete { "#~|" } else { "#|" };
-        out.push_str(&format!("{marker} msgid \"{}\"\n", po_escape(prev)));
+    let marker = if entry.obsolete { "#~|" } else { "#|" };
+    let previous = |name: &str| entry.properties.get(name);
+    for (field, text) in [
+        ("msgctxt", previous(PREVIOUS[0].1)),
+        ("msgid", entry.previous_source.as_ref()),
+        ("msgid_plural", previous(PREVIOUS[1].1)),
+    ] {
+        if let Some(text) = text {
+            out.push_str(&format!("{marker} {field} \"{}\"\n", po_escape(text)));
+        }
     }
 
     let mut texts = String::new();

@@ -27,30 +27,86 @@ fn heading_to_key(text: &str) -> String {
         // Other punctuation (?, !, etc.) is silently dropped
     }
 
-    result
+    match result.is_empty() {
+        // Such as an emoji
+        true => "section".to_string(),
+        false => result,
+    }
+}
+
+/// The line without its indentation, which can be of three spaces. With more, it is
+/// code.
+fn outer_line(line: &str) -> Option<&str> {
+    let text = line.trim_start_matches(' ');
+    (line.len() - text.len() < 4).then_some(text)
 }
 
 /// Count the heading level from a line starting with '#' characters.
 /// Returns (level, heading_text) or None if not a heading line.
 fn parse_heading_line(line: &str) -> Option<(usize, String)> {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with('#') {
-        return None;
-    }
-
-    let level = trimmed.chars().take_while(|&c| c == '#').count();
+    let line = outer_line(line)?;
+    let level = line.chars().take_while(|&c| c == '#').count();
     if level == 0 || level > 6 {
         return None;
     }
 
     // Must have a space after the '#' chars (standard Markdown)
-    let rest = &trimmed[level..];
-    if !rest.starts_with(' ') && !rest.is_empty() {
+    let rest = &line[level..];
+    if !rest.starts_with([' ', '\t']) && !rest.is_empty() {
         return None;
     }
 
     let text = rest.trim().to_string();
     Some((level, text))
+}
+
+/// The mark above or below a block of code: three backticks or tildes, or more. A
+/// line below the block has nothing else.
+fn fence_of(line: &str) -> Option<(char, usize, bool)> {
+    let line = outer_line(line)?;
+    let mark = line.chars().next().filter(|c| ['`', '~'].contains(c))?;
+    let rest = line.trim_start_matches(mark);
+    let length = line.len() - rest.len();
+    (length > 2).then(|| (mark, length, rest.trim().is_empty()))
+}
+
+/// The key of what is above the first heading
+const PREAMBLE: &str = "preamble";
+
+/// The key of the front matter in other formats
+pub(crate) const FRONT_MATTER: &str = "front-matter";
+
+/// Add a section with its heading, which is a text like any other. Two sections can
+/// have the same one.
+fn add_section(entries: &mut IndexMap<String, I18nEntry>, key: &str, lines: &[&str]) {
+    let is_text = |line: &&str| !line.trim().is_empty();
+    let Some(first) = lines.iter().position(is_text) else {
+        return;
+    };
+    let last = lines.iter().rposition(is_text).unwrap_or(first);
+    let numbered = (1..).map(|number| format!("{key}-{number}"));
+    let mut keys = std::iter::once(key.to_string()).chain(numbered);
+    let key = keys.find(|key| !entries.contains_key(key));
+    let key = key.expect("one of the keys is free");
+    entries.insert(
+        key.clone(),
+        I18nEntry {
+            key,
+            value: EntryValue::Simple(lines[first..=last].join("\n")),
+            ..Default::default()
+        },
+    );
+}
+
+/// Whether an entry was a part of a document, which needs no heading from its key.
+fn is_section(entry: &I18nEntry) -> bool {
+    let text = entry.value.plain_text();
+    let first = text.lines().next().unwrap_or_default();
+    match entry.key.as_str() {
+        PREAMBLE => true,
+        FRONT_MATTER => first == "---",
+        _ => parse_heading_line(first).is_some(),
+    }
 }
 
 /// Parse front matter delimited by `---` markers.
@@ -143,59 +199,35 @@ impl FormatParser for Parser {
         let mut entries = IndexMap::new();
         // Stack of (level, key_segment) for building nested keys
         let mut heading_stack: Vec<(usize, String)> = Vec::new();
-        let mut current_content_lines: Vec<String> = Vec::new();
-        let mut current_key: Option<String> = None;
+        let mut key = PREAMBLE.to_string();
+        let mut section: Vec<&str> = Vec::new();
+        // The mark that a block of code ends with
+        let mut fence: Option<(char, usize)> = None;
 
-        let lines: Vec<&str> = body.lines().collect();
-
-        for line in &lines {
-            if let Some((level, heading_text)) = parse_heading_line(line) {
-                // Flush previous section
-                if let Some(key) = current_key.take() {
-                    let value = finalize_content(&current_content_lines);
-                    if !value.is_empty() {
-                        entries.insert(
-                            key.clone(),
-                            I18nEntry {
-                                key,
-                                value: EntryValue::Simple(value),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    current_content_lines.clear();
+        for line in body.lines() {
+            match (fence, fence_of(line)) {
+                (None, Some((mark, length, _))) => fence = Some((mark, length)),
+                (Some((mark, length)), Some((end, count, true))) if mark == end => {
+                    fence = fence.filter(|_| count < length);
                 }
+                _ => {}
+            }
+            // `# install it` in a block of code is no heading.
+            let heading = parse_heading_line(line).filter(|_| fence.is_none());
+            if let Some((level, heading_text)) = heading {
+                add_section(&mut entries, &key, &section);
+                section.clear();
 
                 // Update heading stack: remove headings at same or deeper level
                 while heading_stack.last().is_some_and(|(l, _)| *l >= level) {
                     heading_stack.pop();
                 }
-
-                let key_segment = heading_to_key(&heading_text);
-                let full_key = build_key(&heading_stack, level, &heading_text);
-
-                heading_stack.push((level, key_segment));
-                current_key = Some(full_key);
-            } else {
-                // Accumulate content lines
-                current_content_lines.push(line.to_string());
+                key = build_key(&heading_stack, level, &heading_text);
+                heading_stack.push((level, heading_to_key(&heading_text)));
             }
+            section.push(line);
         }
-
-        // Flush final section
-        if let Some(key) = current_key.take() {
-            let value = finalize_content(&current_content_lines);
-            if !value.is_empty() {
-                entries.insert(
-                    key.clone(),
-                    I18nEntry {
-                        key,
-                        value: EntryValue::Simple(value),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
+        add_section(&mut entries, &key, &section);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -230,47 +262,6 @@ impl FormatParser for Parser {
     }
 }
 
-/// Convert accumulated content lines into a single value string.
-/// Leading/trailing blank lines are stripped, and paragraphs are joined with \n\n.
-fn finalize_content(lines: &[String]) -> String {
-    // Trim leading and trailing empty lines
-    let mut start = 0;
-    while start < lines.len() && lines[start].trim().is_empty() {
-        start += 1;
-    }
-    let mut end = lines.len();
-    while end > start && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
-
-    if start >= end {
-        return String::new();
-    }
-
-    // Join the lines, preserving paragraph breaks (blank lines become \n\n)
-    let trimmed = &lines[start..end];
-    let mut result = String::new();
-    let mut prev_blank = false;
-
-    for (i, line) in trimmed.iter().enumerate() {
-        if line.trim().is_empty() {
-            prev_blank = true;
-        } else {
-            if i > 0 {
-                if prev_blank {
-                    result.push_str("\n\n");
-                } else {
-                    result.push('\n');
-                }
-            }
-            result.push_str(line);
-            prev_blank = false;
-        }
-    }
-
-    result
-}
-
 // ---------------------------------------------------------------------------
 // Writer implementation
 // ---------------------------------------------------------------------------
@@ -295,6 +286,11 @@ impl FormatWriter for Writer {
 
         // Write entries as headings with content
         for (_key, entry) in &resource.entries {
+            if is_section(entry) {
+                output.push_str(&entry.value.plain_text());
+                output.push_str("\n\n");
+                continue;
+            }
             let parts: Vec<&str> = entry.key.split('.').collect();
 
             // Emit any missing intermediate headings.
@@ -348,6 +344,20 @@ impl FormatWriter for Writer {
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
+    }
+
+    fn keeps_data_of(&self, source: FormatId) -> bool {
+        source == FormatId::Markdown
+    }
+
+    /// The name of any other text becomes a heading.
+    fn content_warnings(&self, resource: &I18nResource) -> Vec<DataLossWarning> {
+        let is_kept = |name: &str| heading_to_key(&key_to_heading(name)) == name;
+        let is_valid = |key: &str| {
+            let entry = resource.entries.get(key);
+            entry.is_some_and(is_section) || key.split('.').all(is_kept)
+        };
+        rejected_names(resource, "a Markdown heading", is_valid)
     }
 }
 

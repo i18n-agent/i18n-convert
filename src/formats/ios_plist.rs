@@ -164,6 +164,8 @@ impl FormatParser for Parser {
 
         let mut entries = IndexMap::new();
         walk_dict(&dict, "", &mut entries);
+        let comments = plist_comments(&xml_lines(content));
+        attach_comments(&mut entries, comments, CommentRole::General);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {

@@ -29,10 +29,45 @@ struct TuBuilder {
     notes: Vec<String>,
     properties: IndexMap<String, String>,
     variants: Vec<TuvData>,
-    change_date: Option<String>,
-    change_id: Option<String>,
     // Current property type being parsed
     current_prop_type: Option<String>,
+}
+
+/// What a `<tu>` can have as attributes. The other properties are elements.
+const UNIT_ATTRIBUTES: [&str; 13] = [
+    "changedate",
+    "changeid",
+    "creationdate",
+    "creationid",
+    "creationtool",
+    "creationtoolversion",
+    "datatype",
+    "lastusagedate",
+    "o-encoding",
+    "o-tmf",
+    "segtype",
+    "srclang",
+    "usagecount",
+];
+
+/// The properties of the text in one language are named after it: `de:x-origin` for
+/// an element, and `de@changedate` for an attribute.
+fn text_properties<'a>(
+    entry: &'a I18nEntry,
+    lang: &'a str,
+    mark: char,
+) -> impl Iterator<Item = (&'a str, &'a String)> {
+    let properties = entry.properties.iter();
+    properties.filter_map(move |(name, value)| {
+        let (language, name) = name.split_once(mark)?;
+        same_locale(language, lang).then_some((name, value))
+    })
+}
+
+/// Whether a property is of the text in one language
+fn is_of_text(name: &str) -> bool {
+    let language = name.split([':', '@']).next().unwrap_or_default();
+    language.len() < name.len() && is_locale_code(language)
 }
 
 #[derive(Debug, Default)]
@@ -104,6 +139,7 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: true,
+            repeated_texts: true,
             ..Default::default()
         }
     }
@@ -163,6 +199,11 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
     let mut units: Vec<TuBuilder> = Vec::new();
     let mut current_tu: Option<TuBuilder> = None;
     let mut current_tuv_lang: Option<String> = None;
+    // A note or a property is of the unit or of one of its texts.
+    let outer_state = |lang: &Option<String>| match lang {
+        Some(_) => ParseState::Tuv,
+        None => ParseState::Tu,
+    };
 
     // Header-level data
     let mut seg_type: Option<String> = None;
@@ -203,19 +244,26 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
                     }
                     "tu" => {
                         state = ParseState::Tu;
-                        let tuid = get_attr(e, b"tuid").unwrap_or_default();
-                        let change_date = get_attr(e, b"changedate");
-                        let change_id = get_attr(e, b"changeid");
+                        let attribute =
+                            |name: &str| Some((name.to_string(), get_attr(e, name.as_bytes())?));
                         current_tu = Some(TuBuilder {
-                            tuid,
-                            change_date,
-                            change_id,
+                            tuid: get_attr(e, b"tuid").unwrap_or_default(),
+                            properties: UNIT_ATTRIBUTES.into_iter().filter_map(attribute).collect(),
                             ..Default::default()
                         });
                     }
                     "tuv" => {
                         state = ParseState::Tuv;
                         current_tuv_lang = get_lang_attr(e);
+                        if let (Some(tu), Some(lang)) = (&mut current_tu, &current_tuv_lang) {
+                            for attribute in e.attributes().flatten() {
+                                let name = String::from_utf8_lossy(attribute.key.as_ref());
+                                let value = get_attr(e, name.as_bytes()).unwrap_or_default();
+                                if !["xml:lang", "lang"].contains(&&*name) {
+                                    tu.properties.insert(format!("{lang}@{name}"), value);
+                                }
+                            }
+                        }
                     }
                     "seg" => {
                         let text = read_text_element(&mut reader, e, true, &read_code)?;
@@ -226,14 +274,18 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
                             });
                         }
                     }
-                    "note" if state == ParseState::Tu => {
+                    "note" if matches!(state, ParseState::Tu | ParseState::Tuv) => {
                         state = ParseState::Note;
                         text_buf.clear();
                     }
-                    "prop" if state == ParseState::Tu => {
+                    "prop" if matches!(state, ParseState::Tu | ParseState::Tuv) => {
                         state = ParseState::Prop;
                         if let Some(ref mut tu) = current_tu {
-                            tu.current_prop_type = get_attr(e, b"type");
+                            let kind = get_attr(e, b"type");
+                            tu.current_prop_type = match &current_tuv_lang {
+                                Some(lang) => kind.map(|kind| format!("{lang}:{kind}")),
+                                None => kind,
+                            };
                         }
                         text_buf.clear();
                     }
@@ -258,7 +310,7 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
                             tu.notes.push(text_buf.clone());
                         }
                         text_buf.clear();
-                        state = ParseState::Tu;
+                        state = outer_state(&current_tuv_lang);
                     }
                     "prop" if matches!(state, ParseState::Prop) => {
                         if let Some(ref mut tu) = current_tu {
@@ -267,7 +319,7 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
                             }
                         }
                         text_buf.clear();
-                        state = ParseState::Tu;
+                        state = outer_state(&current_tuv_lang);
                     }
                     "tu" => {
                         units.extend(current_tu.take());
@@ -302,9 +354,13 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
             same_locale(lang, &source_lang) || same_language(lang, &source_lang) && !is_target
         }
     };
+    let mut languages = units
+        .iter()
+        .flat_map(|unit| &unit.variants)
+        .map(|v| &v.lang);
     // One language for the whole file. A unit without it is untranslated.
     let target = match locale {
-        Some(wanted) if is_source(wanted) => None,
+        Some(wanted) if is_source(wanted) && languages.any(|l| same_locale(l, wanted)) => None,
         Some(wanted) => match locales.iter().find(|l| same_locale(l, wanted)) {
             Some(found) => Some(found.clone()),
             None => {
@@ -349,10 +405,6 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
         let text = text.map(InlineText::plain);
         let source = source.map(InlineText::plain);
 
-        let mut properties = tu.properties;
-        properties.extend(tu.change_date.map(|v| ("changedate".to_string(), v)));
-        properties.extend(tu.change_id.map(|v| ("changeid".to_string(), v)));
-
         let key = if !tu.tuid.is_empty() {
             tu.tuid
         } else {
@@ -375,7 +427,7 @@ fn parse_tmx(content: &[u8], locale: Option<&str>) -> Result<I18nResource, Parse
                 })
                 .collect(),
             source,
-            properties,
+            properties: tu.properties,
             ..Default::default()
         };
         insert_unique(&mut entries, None, entry);
@@ -498,12 +550,10 @@ impl Writer {
         let mut tu_start = BytesStart::new("tu");
         push_text_attr(&mut tu_start, "tuid", &entry.key);
 
-        // Write changedate and changeid from properties
-        if let Some(cd) = entry.properties.get("changedate") {
-            tu_start.push_attribute(("changedate", cd.as_str()));
-        }
-        if let Some(ci) = entry.properties.get("changeid") {
-            tu_start.push_attribute(("changeid", ci.as_str()));
+        for name in UNIT_ATTRIBUTES {
+            if let Some(value) = entry.properties.get(name) {
+                push_text_attr(&mut tu_start, name, value);
+            }
         }
 
         writer
@@ -515,9 +565,8 @@ impl Writer {
             write_plain_element(writer, BytesStart::new("note"), &comment.text)?;
         }
 
-        // <prop> elements (excluding changedate/changeid which are on <tu>)
         for (prop_type, prop_value) in &entry.properties {
-            if prop_type == "changedate" || prop_type == "changeid" {
+            if UNIT_ATTRIBUTES.contains(&prop_type.as_str()) || is_of_text(prop_type) {
                 continue;
             }
             let mut prop_start = BytesStart::new("prop");
@@ -537,12 +586,12 @@ impl Writer {
 
         // Source <tuv>, unless the file only has the one language
         if entry.source.is_some() && !same_locale(src_lang, trg_lang) {
-            self.write_tuv(writer, src_lang, texts.source)?;
+            self.write_tuv(writer, entry, src_lang, texts.source)?;
         }
 
         // Target <tuv>
         if !target_text.is_empty() {
-            self.write_tuv(writer, trg_lang, texts.target)?;
+            self.write_tuv(writer, entry, trg_lang, texts.target)?;
         }
 
         // </tu>
@@ -556,14 +605,23 @@ impl Writer {
     fn write_tuv(
         &self,
         writer: &mut XmlWriter<Cursor<&mut Vec<u8>>>,
+        entry: &I18nEntry,
         lang: &str,
         text: Tagged,
     ) -> Result<(), WriteError> {
         let mut tuv_start = BytesStart::new("tuv");
         tuv_start.push_attribute(("xml:lang", lang));
+        for (name, value) in text_properties(entry, lang, '@') {
+            push_text_attr(&mut tuv_start, name, value);
+        }
         writer
             .write_event(Event::Start(tuv_start))
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
+        for (kind, value) in text_properties(entry, lang, ':') {
+            let mut start = BytesStart::new("prop");
+            push_text_attr(&mut start, "type", kind);
+            write_plain_element(writer, start, value)?;
+        }
 
         write_text_element(writer, BytesStart::new("seg"), text)?;
 

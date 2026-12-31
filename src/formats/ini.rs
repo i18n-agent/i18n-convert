@@ -14,23 +14,24 @@ struct RawEntry {
     section: Option<String>,
     key: String,
     value: String,
-    comments: Vec<(String, char)>,
     delimiter: char,
 }
 
 fn parse_ini_content(content: &str) -> Result<I18nResource, ParseError> {
     let mut raw_entries: Vec<RawEntry> = Vec::new();
     let mut current_section: Option<String> = None;
-    let mut pending_comments: Vec<(String, char)> = Vec::new();
+    let mut comments = Comments::default();
     let mut first_delimiter: Option<char> = None;
     let mut first_comment_char: Option<char> = None;
 
-    for line in content.lines() {
+    // How far in the last text starts
+    let mut last_indent: Option<usize> = None;
+
+    for (i, line) in content.lines().enumerate() {
         let trimmed = line.trim();
 
-        // Blank lines reset pending comments
         if trimmed.is_empty() {
-            pending_comments.clear();
+            comments.blank_line();
             continue;
         }
 
@@ -40,13 +41,7 @@ fn parse_ini_content(content: &str) -> Result<I18nResource, ParseError> {
             if first_comment_char.is_none() {
                 first_comment_char = Some(ch);
             }
-            let text = &trimmed[1..];
-            let text = if let Some(stripped) = text.strip_prefix(' ') {
-                stripped
-            } else {
-                text
-            };
-            pending_comments.push((text.to_string(), ch));
+            comments.add(trimmed);
             continue;
         }
 
@@ -54,30 +49,62 @@ fn parse_ini_content(content: &str) -> Result<I18nResource, ParseError> {
         if trimmed.starts_with('[') {
             if let Some(end) = trimmed.find(']') {
                 let section_name = trimmed[1..end].trim().to_string();
+                comments.next_group();
+                last_indent = None;
                 current_section = Some(section_name);
-                pending_comments.clear();
                 continue;
             }
         }
 
-        // Key-value pair
-        if let Some((key, value, delimiter)) = split_ini_kv(trimmed) {
+        let indent = line.len() - line.trim_start().len();
+        let Some((key, value, delimiter)) = split_ini_kv(trimmed) else {
+            // Python writes the next line of a text further in.
+            let is_next_line = last_indent.is_some_and(|last| indent > last);
+            let last = raw_entries.last_mut().filter(|_| is_next_line);
+            let last = last.ok_or_else(|| {
+                ParseError::InvalidFormat(format!("Cannot read INI line {}: {trimmed}", i + 1))
+            })?;
+            last.value.push('\n');
+            last.value.push_str(&unescape_ini_value(trimmed));
+            continue;
+        };
+        {
+            last_indent = Some(indent);
             if first_delimiter.is_none() {
                 first_delimiter = Some(delimiter);
             }
 
+            comments.text(&make_full_key(&current_section, &key));
+            comments.next_line();
             raw_entries.push(RawEntry {
                 section: current_section.clone(),
                 key,
                 value,
-                comments: std::mem::take(&mut pending_comments),
                 delimiter,
             });
         }
     }
 
+    // Joomla and PHP have every text in quotes, which are no part of it.
+    let is_quoted = |raw: &RawEntry| {
+        let text = raw.value.strip_prefix('"');
+        text.is_some_and(|text| text.ends_with('"'))
+    };
+    let quoted = raw_entries.iter().any(is_quoted)
+        && raw_entries
+            .iter()
+            .all(|raw| raw.value.is_empty() || is_quoted(raw));
+    for raw in raw_entries.iter_mut().filter(|_| quoted) {
+        let text = raw
+            .value
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'));
+        raw.value = text.unwrap_or_default().replace("\\\"", "\"");
+    }
+
     // Now group plural keys and build IR entries
-    let entries = group_entries(raw_entries)?;
+    let mut entries = group_entries(raw_entries)?;
+    attach_comments(&mut entries, comments.found, CommentRole::General);
 
     Ok(I18nResource {
         metadata: ResourceMetadata {
@@ -86,6 +113,7 @@ fn parse_ini_content(content: &str) -> Result<I18nResource, ParseError> {
                 section: None,
                 delimiter: first_delimiter,
                 comment_char: first_comment_char,
+                quoted,
             })),
             ..Default::default()
         },
@@ -142,22 +170,18 @@ fn escape_ini_value(s: &str) -> String {
 
 /// Split a line into key, value, and delimiter.
 fn split_ini_kv(line: &str) -> Option<(String, String, char)> {
-    // Try = first, then :
-    if let Some(pos) = line.find('=') {
-        let key = line[..pos].trim().to_string();
-        let raw_value = line[pos + 1..].trim().to_string();
-        if !key.is_empty() {
-            return Some((key, unescape_ini_value(&raw_value), '='));
-        }
-    }
-    if let Some(pos) = line.find(':') {
-        let key = line[..pos].trim().to_string();
-        let raw_value = line[pos + 1..].trim().to_string();
-        if !key.is_empty() {
-            return Some((key, unescape_ini_value(&raw_value), ':'));
-        }
-    }
-    None
+    let equals = line.find('=');
+    // `menu:file = File` has a colon in its name, and `sum: 1 + 1 = 2` an equals sign
+    // in its text.
+    let is_separator = |colon: &usize| {
+        let after = &line[colon + 1..];
+        let is_end = after.is_empty() || after.starts_with(char::is_whitespace);
+        equals.is_none_or(|equals| *colon < equals && is_end)
+    };
+    let at = line.find(':').filter(is_separator).or(equals)?;
+    let (key, value) = (line[..at].trim(), line[at + 1..].trim());
+    let delimiter = line[at..].chars().next()?;
+    (!key.is_empty()).then(|| (key.to_string(), unescape_ini_value(value), delimiter))
 }
 
 /// Build the full IR key from section and key name.
@@ -206,7 +230,6 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
         }
 
         let mut ps = PluralSet::default();
-        let mut comments = Vec::new();
         let mut section = None;
         let mut delimiter = '=';
 
@@ -227,30 +250,16 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
                 "other" => ps.other = raw.value.clone(),
                 _ => {}
             }
-
-            // Collect comments from the first entry (typically _one or _other)
-            if comments.is_empty() {
-                for (text, _ch) in &raw.comments {
-                    if !text.is_empty() {
-                        comments.push(Comment {
-                            text: text.clone(),
-                            role: CommentRole::General,
-                            priority: None,
-                            annotates: None,
-                        });
-                    }
-                }
-            }
         }
 
         let entry = I18nEntry {
             key: base_key.clone(),
             value: EntryValue::Plural(ps),
-            comments,
             format_ext: Some(FormatExtension::Ini(IniExt {
                 section,
                 delimiter: Some(delimiter),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         };
@@ -267,26 +276,14 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
         let raw = &raw_entries[idx];
         let full_key = make_full_key(&raw.section, &raw.key);
 
-        let mut entry_comments = Vec::new();
-        for (text, _ch) in &raw.comments {
-            if !text.is_empty() {
-                entry_comments.push(Comment {
-                    text: text.clone(),
-                    role: CommentRole::General,
-                    priority: None,
-                    annotates: None,
-                });
-            }
-        }
-
         let entry = I18nEntry {
             key: full_key.clone(),
             value: EntryValue::Simple(raw.value.clone()),
-            comments: entry_comments,
             format_ext: Some(FormatExtension::Ini(IniExt {
                 section: raw.section.clone(),
                 delimiter: Some(raw.delimiter),
                 comment_char: None,
+                quoted: false,
             })),
             ..Default::default()
         };
@@ -304,9 +301,9 @@ fn write_ini(resource: &I18nResource) -> String {
     let mut out = String::new();
 
     // Determine default delimiter from resource metadata
-    let default_delim = match &resource.metadata.format_ext {
-        Some(FormatExtension::Ini(ext)) => ext.delimiter.unwrap_or('='),
-        _ => '=',
+    let (default_delim, is_quoted) = match &resource.metadata.format_ext {
+        Some(FormatExtension::Ini(ext)) => (ext.delimiter.unwrap_or('='), ext.quoted),
+        _ => ('=', false),
     };
 
     // Group entries by section
@@ -371,88 +368,33 @@ fn write_ini(resource: &I18nResource) -> String {
                 }
             }
 
+            let line = |name: &str, text: &str| match is_quoted {
+                true => {
+                    let text = escape_ini_value(text).replace('"', "\\\"");
+                    format!("{name}{delim}\"{text}\"\n")
+                }
+                false => format!("{name} {delim} {}\n", escape_ini_value(text)),
+            };
             match &entry.value {
-                EntryValue::Simple(val) => {
-                    out.push_str(&format!(
-                        "{} {} {}\n",
-                        local_key,
-                        delim,
-                        escape_ini_value(val)
-                    ));
-                }
-                EntryValue::Plural(ps) => {
+                EntryValue::Plural(set) => {
                     // Write each plural form as separate key with suffix
-                    if let Some(ref zero) = ps.zero {
-                        out.push_str(&format!(
-                            "{}_zero {} {}\n",
-                            local_key,
-                            delim,
-                            escape_ini_value(zero)
-                        ));
+                    let forms = [&set.zero, &set.one, &set.two, &set.few, &set.many];
+                    let forms = forms.into_iter().map(Option::as_ref);
+                    for (text, (suffix, _)) in forms.chain([Some(&set.other)]).zip(PLURAL_SUFFIXES)
+                    {
+                        if let Some(text) = text {
+                            out.push_str(&line(&format!("{local_key}{suffix}"), text));
+                        }
                     }
-                    if let Some(ref one) = ps.one {
-                        out.push_str(&format!(
-                            "{}_one {} {}\n",
-                            local_key,
-                            delim,
-                            escape_ini_value(one)
-                        ));
-                    }
-                    if let Some(ref two) = ps.two {
-                        out.push_str(&format!(
-                            "{}_two {} {}\n",
-                            local_key,
-                            delim,
-                            escape_ini_value(two)
-                        ));
-                    }
-                    if let Some(ref few) = ps.few {
-                        out.push_str(&format!(
-                            "{}_few {} {}\n",
-                            local_key,
-                            delim,
-                            escape_ini_value(few)
-                        ));
-                    }
-                    if let Some(ref many) = ps.many {
-                        out.push_str(&format!(
-                            "{}_many {} {}\n",
-                            local_key,
-                            delim,
-                            escape_ini_value(many)
-                        ));
-                    }
-                    out.push_str(&format!(
-                        "{}_other {} {}\n",
-                        local_key,
-                        delim,
-                        escape_ini_value(&ps.other)
-                    ));
                 }
-                EntryValue::Array(arr) => {
-                    out.push_str(&format!(
-                        "{} {} {}\n",
-                        local_key,
-                        delim,
-                        escape_ini_value(&arr.join(", "))
-                    ));
+                EntryValue::Simple(text) => out.push_str(&line(local_key, text)),
+                EntryValue::Array(texts) => out.push_str(&line(local_key, &texts.join(", "))),
+                EntryValue::Select(set) => {
+                    let text = set.cases.values().next().cloned().unwrap_or_default();
+                    out.push_str(&line(local_key, &text));
                 }
-                EntryValue::Select(ss) => {
-                    let val = ss.cases.values().next().cloned().unwrap_or_default();
-                    out.push_str(&format!(
-                        "{} {} {}\n",
-                        local_key,
-                        delim,
-                        escape_ini_value(&val)
-                    ));
-                }
-                EntryValue::MultiVariablePlural(mvp) => {
-                    out.push_str(&format!(
-                        "{} {} {}\n",
-                        local_key,
-                        delim,
-                        escape_ini_value(&mvp.pattern)
-                    ));
+                EntryValue::MultiVariablePlural(plurals) => {
+                    out.push_str(&line(local_key, &plurals.pattern));
                 }
             }
         }

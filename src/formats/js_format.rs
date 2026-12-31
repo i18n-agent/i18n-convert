@@ -1,151 +1,10 @@
 use super::*;
 use indexmap::IndexMap;
 use regex::Regex;
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 pub struct Parser;
 pub struct Writer;
-
-// ---------------------------------------------------------------------------
-// Comment extraction
-// ---------------------------------------------------------------------------
-
-/// The comments in an object literal, by the key right below them. One that is on
-/// a line with code is about that code.
-fn comments_by_key(script: &str) -> HashMap<String, Vec<String>> {
-    let mut found = HashMap::new();
-    let mut above: Vec<String> = Vec::new();
-    // The groups and lists around a place by their keys, and the place in a list
-    let mut open: Vec<(String, Option<usize>)> = Vec::new();
-    // The key of the value that comes next, or that its name comes first
-    let mut key = String::new();
-    let mut is_name = false;
-    let mut rest = script;
-    let mut breaks = 1;
-    loop {
-        let code = rest.trim_start();
-        breaks += rest[..rest.len() - code.len()].matches('\n').count();
-        if breaks > 1 && !above.is_empty() {
-            above.clear();
-        }
-        let Some(first) = code.chars().next() else {
-            return found;
-        };
-        let is_comment = code.starts_with("//") || code.starts_with("/*");
-        let end = match first {
-            '/' if code.starts_with("//") => code.find('\n'),
-            '/' if is_comment => code[2..].find("*/").map(|end| end + 4),
-            '"' | '\'' | '`' => end_of_string(code, first),
-            ',' | ':' | '{' | '}' | '[' | ']' => Some(1),
-            _ => code.find(|c: char| c.is_whitespace() || ",:{}[]\"'`/".contains(c)),
-        };
-        let end = end.unwrap_or(code.len()).max(first.len_utf8());
-        let token = &code[..end];
-        rest = &code[end..];
-        let is_line = std::mem::take(&mut breaks) > 0;
-        match first {
-            _ if is_comment => {
-                if is_line {
-                    above.extend(comment_text(token));
-                }
-            }
-            '{' => {
-                open.push((key.clone(), None));
-                is_name = true;
-            }
-            '[' => {
-                open.push((key.clone(), Some(0)));
-                key = join_key(&key, &position_name(0));
-                is_name = false;
-            }
-            '}' | ']' => {
-                open.pop();
-                // The rest of the script is not read.
-                if open.is_empty() && first == '}' {
-                    return found;
-                }
-                above.clear();
-                is_name = false;
-            }
-            ',' => match open.last_mut() {
-                Some((list, Some(position))) => {
-                    *position += 1;
-                    key = join_key(list, &position_name(*position));
-                }
-                group => is_name = group.is_some(),
-            },
-            ':' => is_name = false,
-            _ if is_name => {
-                let name = match first {
-                    '"' | '\'' => json5::from_str(token).unwrap_or_default(),
-                    _ => token.to_string(),
-                };
-                let group = open.last().map_or("", |(group, _)| group);
-                key = join_key(group, &name);
-                is_name = false;
-                if !above.is_empty() {
-                    found.insert(key.clone(), std::mem::take(&mut above));
-                }
-            }
-            _ => above.clear(),
-        }
-    }
-}
-
-/// Where a string ends that starts with this quote
-fn end_of_string(code: &str, quote: char) -> Option<usize> {
-    let mut is_escaped = false;
-    let end = code.char_indices().skip(1).find(|(_, c)| {
-        let is_end = *c == quote && !is_escaped;
-        is_escaped = *c == '\\' && !is_escaped;
-        is_end
-    });
-    end.map(|(end, _)| end + 1)
-}
-
-/// The text of a comment, if it has one
-fn comment_text(comment: &str) -> Option<String> {
-    let text = match comment.strip_prefix("//") {
-        Some(text) => text.trim().to_string(),
-        None => {
-            let lines = comment
-                .trim_start_matches('/')
-                .trim_end_matches("*/")
-                .lines();
-            let lines = lines.map(|line| line.trim().trim_start_matches('*').trim());
-            let lines: Vec<&str> = lines.collect();
-            lines.join("\n").trim().to_string()
-        }
-    };
-    Some(text).filter(|text| !text.is_empty())
-}
-
-/// Give the entries the comments above them in the script. A plural has those of all
-/// its forms.
-pub(super) fn add_comments(entries: &mut IndexMap<String, I18nEntry>, script: &str) {
-    let mut comments = comments_by_key(script);
-    if comments.is_empty() {
-        return;
-    }
-    for (key, entry) in entries {
-        let texts = match &entry.value {
-            EntryValue::Plural(_) => {
-                let forms = PLURAL_SUFFIXES.iter();
-                let texts = forms.filter_map(|(form, _)| comments.remove(&format!("{key}{form}")));
-                texts.flatten().collect()
-            }
-            _ => comments.remove(key).unwrap_or_default(),
-        };
-        let texts = texts.into_iter().map(|text| Comment {
-            text,
-            role: CommentRole::Translator,
-            priority: None,
-            annotates: None,
-        });
-        entry.comments = texts.collect();
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Export style detection
@@ -252,90 +111,89 @@ pub(super) fn extract_object_literal(text: &str) -> Option<&str> {
     None
 }
 
-/// Strip single-line (//) and multi-line (/* */) comments from JS source,
-/// being careful not to strip comment-like patterns inside strings.
-fn strip_js_comments(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-
-    while i < len {
-        // Check for string literals
-        if chars[i] == '"' || chars[i] == '\'' || chars[i] == '`' {
-            let quote = chars[i];
-            result.push(quote);
-            i += 1;
-            while i < len {
-                if chars[i] == '\\' {
-                    result.push(chars[i]);
-                    i += 1;
-                    if i < len {
-                        result.push(chars[i]);
-                        i += 1;
-                    }
-                    continue;
-                }
-                if chars[i] == quote {
-                    result.push(quote);
-                    i += 1;
-                    break;
-                }
-                result.push(chars[i]);
-                i += 1;
-            }
-            continue;
+/// The script with spaces in place of its comments, so that everything else keeps
+/// its position.
+fn blank_comments(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut rest = script;
+    while let Some(first) = rest.chars().next() {
+        let is_comment = rest.starts_with("//") || rest.starts_with("/*");
+        let end = match first {
+            _ if rest.starts_with("/*") => rest[2..].find("*/").map(|end| end + 4),
+            _ if is_comment => rest.find('\n'),
+            '"' | '\'' | '`' => end_of_string(rest, first),
+            _ => Some(first.len_utf8()),
+        };
+        let (token, after) = rest.split_at(end.unwrap_or(rest.len()));
+        match is_comment {
+            true => out.extend(token.bytes().map(|b| if b == b'\n' { '\n' } else { ' ' })),
+            false => out.push_str(token),
         }
-
-        // Check for single-line comment
-        if i + 1 < len && chars[i] == '/' && chars[i + 1] == '/' {
-            // Skip until end of line
-            while i < len && chars[i] != '\n' {
-                i += 1;
-            }
-            // Keep the newline to preserve line structure
-            if i < len {
-                result.push('\n');
-                i += 1;
-            }
-            continue;
-        }
-
-        // Check for multi-line comment
-        if i + 1 < len && chars[i] == '/' && chars[i + 1] == '*' {
-            i += 2;
-            while i + 1 < len {
-                if chars[i] == '*' && chars[i + 1] == '/' {
-                    i += 2;
-                    break;
-                }
-                // Preserve newlines for line counting
-                if chars[i] == '\n' {
-                    result.push('\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        result.push(chars[i]);
-        i += 1;
+        rest = after;
     }
-
-    result
+    out
 }
 
-/// Parse the object literal of a script. JSON5 covers the JavaScript syntax
-/// locale files use: unquoted keys, both quote styles and their escapes,
+/// The object that a script exports, or its first one. JSON5 covers the JavaScript
+/// syntax locale files use: unquoted keys, both quote styles and their escapes,
 /// trailing commas.
-pub(super) fn parse_object_literal(text: &str) -> Result<serde_json::Value, ParseError> {
+pub(super) fn read_object(script: &str) -> Result<(serde_json::Value, &str), ParseError> {
+    static DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*(?:export\s+default\b|(?:module\.exports|export)\s*=)\s*([\w$]*)")
+            .expect("valid regex")
+    });
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^\s*(export\s+|exports\.)?(?:(?:const|let|var)\s+)?([\w$]+)\b[^=;{}]*=[^=;{}]*\{",
+        )
+        .expect("valid regex")
+    });
+    let invalid = |problem: String| ParseError::InvalidFormat(problem);
     // Without the comments, an apostrophe or brace in one cannot end the object.
-    let code = strip_js_comments(text);
-    let literal = extract_object_literal(&code).ok_or_else(|| {
-        ParseError::InvalidFormat("No object literal found in the script".to_string())
-    })?;
-    parse_json5(literal)
-        .map_err(|e| ParseError::Json(format!("Failed to parse the object literal: {e}")))
+    let code = blank_comments(script);
+    let named: Vec<(bool, &str, usize)> = NAMED
+        .captures_iter(&code)
+        .map(|found| {
+            let whole = found.get(0).expect("the whole match");
+            let name = found.get(2).expect("a name").as_str();
+            (found.get(1).is_some(), name, whole.end() - 1)
+        })
+        .collect();
+    let start = match DEFAULT.captures(&code) {
+        Some(default) => {
+            let object = named.iter().find(|(_, name, _)| *name == &default[1]);
+            object.map_or(default.get(0).expect("the whole match").end(), |found| {
+                found.2
+            })
+        }
+        None => {
+            let exported: Vec<_> = named
+                .iter()
+                .filter(|(is_exported, ..)| *is_exported)
+                .collect();
+            if exported.len() > 1 {
+                let names: Vec<&str> = exported.iter().map(|(_, name, _)| *name).collect();
+                return Err(invalid(format!(
+                    "this file has several objects: {}. Only one can be read, with \"export default\"",
+                    names.join(", ")
+                )));
+            }
+            exported
+                .first()
+                .copied()
+                .or(named.first())
+                .map_or(0, |found| found.2)
+        }
+    };
+    let literal = extract_object_literal(&code[start..])
+        .ok_or_else(|| invalid("No object literal found in the script".to_string()))?;
+    let start = start
+        + code[start..]
+            .find('{')
+            .expect("an object starts with a brace");
+    let object = parse_json5(literal)
+        .map_err(|e| ParseError::Json(format!("Failed to parse the object literal: {e}")))?;
+    Ok((object, &script[start..start + literal.len()]))
 }
 
 // ---------------------------------------------------------------------------
@@ -638,7 +496,7 @@ impl FormatParser for Parser {
         let export_style = detect_export_style(text);
         let quote_style = detect_quote_style(text);
 
-        let json_value = parse_object_literal(text)?;
+        let (json_value, object) = read_object(text)?;
 
         let obj = json_value
             .as_object()
@@ -652,7 +510,11 @@ impl FormatParser for Parser {
         // Group entries with plural detection and comment association
         let mut entries = group_entries(&flat);
         entries.extend(lists);
-        add_comments(&mut entries, text);
+        attach_comments(
+            &mut entries,
+            script_comments(object, false),
+            CommentRole::Translator,
+        );
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -781,31 +643,30 @@ mod tests {
 
     #[test]
     fn test_clean_object_for_json_single_quotes() {
-        let parsed = parse_object_literal("{ greeting: 'Hello' }").unwrap();
+        let parsed = read_object("{ greeting: 'Hello' }").unwrap().0;
         assert_eq!(parsed["greeting"], "Hello");
     }
 
     #[test]
     fn test_clean_object_for_json_unquoted_keys() {
-        let parsed = parse_object_literal("{ greeting: \"Hello\", farewell: \"Bye\" }").unwrap();
+        let parsed = read_object("{ greeting: \"Hello\", farewell: \"Bye\" }")
+            .unwrap()
+            .0;
         assert_eq!(parsed["greeting"], "Hello");
         assert_eq!(parsed["farewell"], "Bye");
     }
 
     #[test]
     fn test_clean_object_for_json_trailing_comma() {
-        let parsed = parse_object_literal("{ greeting: \"Hello\", }").unwrap();
+        let parsed = read_object("{ greeting: \"Hello\", }").unwrap().0;
         assert_eq!(parsed["greeting"], "Hello");
     }
 
     #[test]
-    fn test_strip_js_comments() {
-        let input = "// comment\nvar x = 1; // inline\n/* block */\nvar y = 2;";
-        let stripped = strip_js_comments(input);
-        assert!(!stripped.contains("comment"));
-        assert!(!stripped.contains("block"));
-        assert!(stripped.contains("var x = 1;"));
-        assert!(stripped.contains("var y = 2;"));
+    fn test_blank_comments() {
+        let input = "// é\nvar x = 1; /* in\nline */ var y = \"//\";";
+        let blank = "     \nvar x = 1;      \n        var y = \"//\";";
+        assert_eq!(blank_comments(input), blank);
     }
 
     #[test]

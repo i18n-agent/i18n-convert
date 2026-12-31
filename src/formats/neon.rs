@@ -13,7 +13,6 @@ pub struct Writer;
 struct RawEntry {
     key: String,
     value: String,
-    comments: Vec<String>,
 }
 
 /// Read one string at the start of `s`: 'single' (`''` is a quote), "double"
@@ -64,10 +63,16 @@ fn ends_value(rest: &str) -> bool {
     rest.starts_with(" #") || rest.starts_with("\t#")
 }
 
+/// The key for the names of a text and its groups. The items of a list have names
+/// here, such as `items[0]`.
+fn key_of<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    let names = names.into_iter().flat_map(|name| split_positions(name));
+    names.fold(String::new(), |group, name| join_key(&group, name))
+}
+
 /// Parse NEON content into raw entries with the keys of `join_key`.
 fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
     let mut raw_entries: Vec<RawEntry> = Vec::new();
-    let mut pending_comments: Vec<String> = Vec::new();
 
     // Stack to track nesting: (indent_level, key_prefix)
     let mut key_stack: Vec<(usize, String)> = Vec::new();
@@ -101,20 +106,7 @@ fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
             ))
         };
 
-        // Blank lines reset pending comments
-        if trimmed.is_empty() {
-            pending_comments.clear();
-            continue;
-        }
-
-        // Comment lines
-        if let Some(text) = trimmed.strip_prefix('#') {
-            let text = if let Some(stripped) = text.strip_prefix(' ') {
-                stripped
-            } else {
-                text
-            };
-            pending_comments.push(text.to_string());
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
 
@@ -149,20 +141,19 @@ fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
                 None => return Err(unreadable()),
             };
 
-            // Build full key from stack. The items of a list have names here.
+            // Build full key from stack.
             let names = key_stack.iter().map(|(_, name)| name).chain([&key_part]);
-            let full_key = names
-                .flat_map(|name| split_positions(name))
-                .fold(String::new(), |group, name| join_key(&group, name));
+            let full_key = key_of(names);
 
             if value_part.is_empty() || value_part.starts_with('#') {
                 // This is a section/group key — push onto stack for nesting
                 key_stack.push((current_level, key_part));
-                // Comments before a section header annotate the section itself,
-                // not the first child — so consume them here.
-                pending_comments.clear();
             } else {
                 // This is a concrete key-value pair
+                // `[a, b]` and `{a: b}` are lists and groups on one line.
+                if value_part.starts_with(['[', '{']) {
+                    return Err(unreadable());
+                }
                 let (value, rest) = read_string(value_part, ends_value).ok_or_else(unreadable)?;
                 let rest = rest.trim();
                 if !rest.is_empty() && !rest.starts_with('#') {
@@ -172,14 +163,16 @@ fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
                 raw_entries.push(RawEntry {
                     key: full_key,
                     value,
-                    comments: std::mem::take(&mut pending_comments),
                 });
             }
         }
     }
 
     // Group entries into IR, handling plural suffixes
-    let entries = group_entries(raw_entries)?;
+    let mut entries = group_entries(raw_entries)?;
+    let comments = yaml_comments(content).into_iter();
+    let comments = comments.map(|(key, text)| (key_of(&split_key(&key)), text));
+    attach_comments(&mut entries, comments.collect(), CommentRole::General);
 
     Ok(I18nResource {
         metadata: ResourceMetadata {
@@ -225,7 +218,6 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
         }
 
         let mut ps = PluralSet::default();
-        let mut comments = Vec::new();
 
         for (category, &idx) in category_map {
             consumed.insert(idx);
@@ -240,26 +232,11 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
                 "other" => ps.other = raw.value.clone(),
                 _ => {}
             }
-
-            // Collect comments from the first entry
-            if comments.is_empty() {
-                for text in &raw.comments {
-                    if !text.is_empty() {
-                        comments.push(Comment {
-                            text: text.clone(),
-                            role: CommentRole::General,
-                            priority: None,
-                            annotates: None,
-                        });
-                    }
-                }
-            }
         }
 
         let entry = I18nEntry {
             key: base_key.clone(),
             value: EntryValue::Plural(ps),
-            comments,
             ..Default::default()
         };
         entries.insert(base_key.clone(), entry);
@@ -273,22 +250,9 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
         }
         let raw = &raw_entries[idx];
 
-        let mut entry_comments = Vec::new();
-        for text in &raw.comments {
-            if !text.is_empty() {
-                entry_comments.push(Comment {
-                    text: text.clone(),
-                    role: CommentRole::General,
-                    priority: None,
-                    annotates: None,
-                });
-            }
-        }
-
         let entry = I18nEntry {
             key: raw.key.clone(),
             value: EntryValue::Simple(raw.value.clone()),
-            comments: entry_comments,
             ..Default::default()
         };
         entries.insert(raw.key.clone(), entry);

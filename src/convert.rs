@@ -1,7 +1,8 @@
+use crate::formats::markdown::FRONT_MATTER;
 use crate::formats::xcstrings::CATALOG_LANGUAGE;
 use crate::formats::{
-    guess_names, insert_unique, nested_key, position, position_name, same_locale, source_language,
-    split_groups, untangle, FormatWriter, ITEM_SEPARATOR,
+    guess_names, insert_unique, is_xliff1, nested_key, position, position_name, same_locale,
+    source_language, split_groups, untangle, FormatWriter, InlineText, ITEM_SEPARATOR,
 };
 use crate::ir::*;
 use indexmap::IndexMap;
@@ -28,18 +29,20 @@ pub fn check_conversion(
         }
         // A list can be written as its items, and an item in its list.
         let first_item = format!("{key}{}", position_name(0));
-        let is_written = [key, &first_item]
-            .into_iter()
-            .any(|key| written.entries.contains_key(key));
-        if entry.obsolete || is_translated(&entry) || is_written {
+        let mut keys = [key, &first_item].into_iter();
+        if entry.obsolete || keys.any(|key| written.entries.contains_key(key)) {
             continue;
         }
         let open = key
             .rfind('[')
             .filter(|open| position(&key[*open..]).is_some());
         let list = open.and_then(|open| written.entries.get(&key[..open]));
-        match list.map(|list| &list.value) {
-            Some(EntryValue::Array(_)) => items.push(key.clone()),
+        let is_in_list = list.is_some_and(|list| matches!(list.value, EntryValue::Array(_)));
+        match (is_translated(&entry), is_in_list) {
+            (true, true) => {}
+            (false, true) => items.push(key.clone()),
+            // A list is left out as a whole.
+            (true, false) if open.is_none() => {}
             _ => untranslated.push(key.clone()),
         }
     }
@@ -76,6 +79,31 @@ pub fn check_conversion(
     }
     let what = "are not translated and will have their source text";
     push_told(&mut warnings, items, "items of lists", what, "untranslated");
+
+    // PO and Qt files have numbers for their plural forms.
+    let has_numbers = matches!(format, FormatId::Po | FormatId::QtLinguist);
+    let is_guess = |entry: &&I18nEntry| match &entry.value {
+        EntryValue::Plural(set) => set.one.is_some() && entry.value.texts().len() > 2,
+        _ => false,
+    };
+    let has_rule = resource.metadata.headers.contains_key("Plural-Forms");
+    let is_known = resource.metadata.locale.is_some() || has_rule;
+    if has_numbers && !is_known && !writer.keeps_data_of(format) {
+        let entries = resource.entries.values().filter(is_guess);
+        let keys: Vec<String> = entries.map(|entry| entry.key.clone()).collect();
+        if !keys.is_empty() {
+            warnings.push(DataLossWarning {
+                severity: WarningSeverity::Error,
+                message: format!(
+                    "The file does not say its language, so the plural forms of {} entries are a guess",
+                    keys.len()
+                ),
+                count: keys.len(),
+                affected_keys: keys,
+                lost_attribute: "languages".to_string(),
+            });
+        }
+    }
 
     warnings.extend(check_data_loss(&written, &writer.capabilities()));
     if !writer.keeps_data_of(format) {
@@ -143,12 +171,32 @@ pub fn prepare(mut resource: I18nResource, writer: &(impl FormatWriter + ?Sized)
     if !target.obsolete_entries {
         resource.entries.retain(|_, entry| !entry.obsolete);
     }
+    let format = resource.metadata.source_format;
+    let has_repeated_texts =
+        matches!(format, FormatId::Xliff2 | FormatId::Tmx) || is_xliff1(format);
+    if has_repeated_texts && !target.repeated_texts {
+        merge_repeated(&mut resource.entries);
+    }
+    // The title of a document can be in its front matter.
+    if let (Some(FormatExtension::Markdown(ext)), false) = (
+        &mut resource.metadata.format_ext,
+        writer.keeps_data_of(format),
+    ) {
+        if let Some(front_matter) = ext.front_matter.take() {
+            let entry = I18nEntry {
+                key: FRONT_MATTER.to_string(),
+                value: EntryValue::Simple(format!("---\n{front_matter}\n---")),
+                ..Default::default()
+            };
+            resource.entries.shift_insert(0, entry.key.clone(), entry);
+        }
+    }
     // A catalog written back as a catalog has a place for the lists of Xcode.
     let is_catalog = resource.metadata.source_format == FormatId::Xcstrings;
     let keeps_lists = target.arrays || is_catalog && target.multiple_languages;
     let entries = std::mem::take(&mut resource.entries);
     resource.entries = if keeps_lists {
-        join_items(entries)
+        join_items(entries, format)
     } else {
         let mut items = IndexMap::new();
         for item in entries.into_values().flat_map(items_of) {
@@ -156,7 +204,6 @@ pub fn prepare(mut resource: I18nResource, writer: &(impl FormatWriter + ?Sized)
         }
         items
     };
-    let format = resource.metadata.source_format;
     if !writer.keeps_data_of(format) {
         resource.entries.retain(|_, entry| !is_data(entry, format));
     }
@@ -191,6 +238,49 @@ pub fn prepare(mut resource: I18nResource, writer: &(impl FormatWriter + ?Sized)
         }
     }
     resource
+}
+
+/// An app has a text once that a document has in several places, with all comments on
+/// it.
+fn merge_repeated(entries: &mut IndexMap<String, I18nEntry>) {
+    // The id in the document. `insert_unique` made the key of it.
+    fn id_of(entry: &I18nEntry) -> &str {
+        let key = entry.key.as_str();
+        let in_part = |part: &String| key.strip_prefix(part)?.strip_prefix('/');
+        let numbered = || {
+            let (id, number) = key.strip_suffix(')')?.rsplit_once(" (")?;
+            number.parse::<usize>().ok().map(|_| id)
+        };
+        let id = entry.part.as_ref().and_then(in_part);
+        id.or_else(numbered).unwrap_or(key)
+    }
+    let mut repeated: HashSet<String> = HashSet::new();
+    let mut comments: Vec<(String, Vec<Comment>)> = Vec::new();
+    for entry in entries.values() {
+        let first = entries.get(id_of(entry)).filter(|first| {
+            first.key != entry.key
+                && first.value == entry.value
+                && first.source == entry.source
+                && first.contexts == entry.contexts
+        });
+        if let Some(first) = first {
+            repeated.insert(entry.key.clone());
+            comments.push((first.key.clone(), entry.comments.clone()));
+        }
+    }
+    for (key, comments) in comments {
+        add_comments(&mut entries[&key], comments);
+    }
+    entries.retain(|key, _| !repeated.contains(key));
+}
+
+/// Add the comments that an entry does not have.
+fn add_comments(entry: &mut I18nEntry, comments: impl IntoIterator<Item = Comment>) {
+    for comment in comments {
+        if !entry.comments.iter().any(|own| own.text == comment.text) {
+            entry.comments.push(comment);
+        }
+    }
 }
 
 /// Take out the forms without a text, where an app would show nothing instead of
@@ -241,6 +331,16 @@ fn items_of(mut entry: I18nEntry) -> Vec<I18nEntry> {
         return vec![entry];
     };
     let texts = std::mem::take(texts);
+    let markup = entry.markup.take().and_then(|markup| match markup.value {
+        Some(EntryValue::Array(texts)) => Some((texts, markup.tags)),
+        _ => None,
+    });
+    // Each item gets the tags in it.
+    let mut marked = InlineText::default();
+    let marked_texts = markup.map(|(texts, tags)| {
+        marked.tags = tags;
+        texts
+    });
     let source = entry.source.take();
     let sources = source.as_deref().map(|source| {
         let sources: Vec<&str> = source.split(ITEM_SEPARATOR).collect();
@@ -249,6 +349,15 @@ fn items_of(mut entry: I18nEntry) -> Vec<I18nEntry> {
     });
     let item = |(position, text): (usize, String)| {
         let name = position_name(position);
+        let markup = marked_texts.as_ref().and_then(|texts| {
+            marked.text = texts.get(position)?.clone();
+            let InlineText { text, tags } = InlineText::join([&marked].into_iter()).ok()?;
+            (!tags.is_empty()).then(|| Markup {
+                value: Some(EntryValue::Simple(text)),
+                source: None,
+                tags,
+            })
+        });
         let source = sources.as_ref().map(|(sources, all)| {
             let own = sources.get(position).copied();
             own.unwrap_or(all).to_string()
@@ -258,7 +367,7 @@ fn items_of(mut entry: I18nEntry) -> Vec<I18nEntry> {
             path: entry.path.clone().map(|names| [names, vec![name]].concat()),
             value: EntryValue::Simple(text),
             source,
-            markup: None,
+            markup,
             ..entry.clone()
         }
     };
@@ -267,7 +376,10 @@ fn items_of(mut entry: I18nEntry) -> Vec<I18nEntry> {
 
 /// Make lists again of what `items_of` took apart. The app takes a list as a
 /// whole, so an item that is not translated gets its source text.
-fn join_items(entries: IndexMap<String, I18nEntry>) -> IndexMap<String, I18nEntry> {
+fn join_items(
+    entries: IndexMap<String, I18nEntry>,
+    format: FormatId,
+) -> IndexMap<String, I18nEntry> {
     let mut lists: HashMap<String, BTreeMap<usize, &I18nEntry>> = HashMap::new();
     // Names of something else, such as a list with groups in it
     let mut others: HashSet<String> = HashSet::new();
@@ -297,7 +409,7 @@ fn join_items(entries: IndexMap<String, I18nEntry>) -> IndexMap<String, I18nEntr
     let mut joined: HashMap<&str, Option<I18nEntry>> = HashMap::new();
     for items in lists.values() {
         joined.extend(items.values().map(|item| (item.key.as_str(), None)));
-        joined.insert(&items[&0].key, Some(join(items.values().copied())));
+        joined.insert(&items[&0].key, Some(join(items.values().copied(), format)));
     }
     let entries = entries.values().filter_map(|entry| {
         let list = joined.remove(entry.key.as_str());
@@ -307,15 +419,28 @@ fn join_items(entries: IndexMap<String, I18nEntry>) -> IndexMap<String, I18nEntr
 }
 
 /// One entry with the texts of all items
-fn join<'a>(items: impl Iterator<Item = &'a I18nEntry> + Clone) -> I18nEntry {
-    let is_translated = items.clone().any(|item| !item.value.is_empty());
+fn join<'a>(items: impl Iterator<Item = &'a I18nEntry> + Clone, format: FormatId) -> I18nEntry {
+    let is_missing = |item: &&I18nEntry| is_untranslated(item, format);
+    let translated = items.clone().find(|item| !is_missing(item));
+    // Some files have the name of an item for its source text.
+    let is_unknown = |item: &I18nEntry| item.source.as_ref() == Some(&item.key);
+    let has_gap = items.clone().filter(is_missing).any(is_unknown);
     let text = |item: &I18nEntry| match &item.source {
-        Some(source) if is_translated && item.value.is_empty() => source.clone(),
+        // Without all of its texts, the list is not translated.
+        _ if has_gap => String::new(),
+        Some(source) if translated.is_some() && is_missing(&item) => source.clone(),
         _ => item.value.plain_text(),
     };
     let sources: Option<Vec<String>> = items.clone().map(|item| item.source.clone()).collect();
     let texts = items.clone().map(text).collect();
     let mut list = items.clone().next().expect("a list has items").clone();
+    for item in items {
+        add_comments(&mut list, item.comments.clone());
+    }
+    if let Some(translated) = translated.filter(|_| !has_gap) {
+        list.state = translated.state;
+        list.flags = translated.flags.clone();
+    }
     list.key = list
         .key
         .strip_suffix("[0]")
@@ -447,7 +572,9 @@ pub fn check_data_loss(
         let mut properties = entry
             .properties
             .keys()
-            .filter(|p| !p.starts_with(CATALOG_LANGUAGE) && *p != "msgid_plural");
+            .filter(|p| !p.starts_with(CATALOG_LANGUAGE) && *p != "msgid_plural")
+            // What a PO entry was before is only of use there.
+            .filter(|p| !p.starts_with("previous_msg"));
         if !target.custom_properties && properties.next().is_some() {
             prop_keys.push(entry.key.clone());
         }
