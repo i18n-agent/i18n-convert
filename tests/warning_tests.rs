@@ -235,10 +235,6 @@ fn no_warnings_for_same_format_xliff() {
             }],
             state: Some(TranslationState::Translated),
             max_width: Some(100),
-            source_references: vec![SourceRef {
-                file: "main.c".to_string(),
-                line: Some(42),
-            }],
             alternatives: vec![AlternativeTranslation {
                 value: "Hi".to_string(),
                 source: None,
@@ -246,11 +242,6 @@ fn no_warnings_for_same_format_xliff() {
                 origin: None,
                 alt_type: None,
             }],
-            properties: {
-                let mut p = IndexMap::new();
-                p.insert("custom_key".to_string(), "custom_val".to_string());
-                p
-            },
             contexts: vec![ContextEntry {
                 context_type: ContextType::Description,
                 value: "Context info".to_string(),
@@ -273,6 +264,30 @@ fn no_warnings_for_same_format_xliff() {
             .map(|w| &w.lost_attribute)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn xliff_warns_about_what_it_does_not_write() {
+    let entry = I18nEntry {
+        key: "greeting".to_string(),
+        source_references: vec![SourceRef {
+            file: "main.c".to_string(),
+            line: Some(42),
+        }],
+        properties: {
+            let mut p = IndexMap::new();
+            p.insert("custom_key".to_string(), "custom_val".to_string());
+            p
+        },
+        ..Default::default()
+    };
+    let ir = I18nResource {
+        metadata: ResourceMetadata::default(),
+        entries: IndexMap::from([("greeting".to_string(), entry)]),
+    };
+    let warnings = check_data_loss(&ir, &xliff1::Writer.capabilities());
+    let lost: Vec<&str> = warnings.iter().map(|w| w.lost_attribute.as_str()).collect();
+    assert_eq!(lost, ["source references", "custom properties"]);
 }
 
 // ── 5. Warning count matches affected entry count ──────────────────────────

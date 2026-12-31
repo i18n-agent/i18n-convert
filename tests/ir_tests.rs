@@ -53,6 +53,8 @@ fn create_plural_entry() {
 fn create_entry_with_all_fields() {
     let entry = I18nEntry {
         key: "test".to_string(),
+        path: None,
+        part: None,
         value: EntryValue::Simple("Test".to_string()),
         comments: vec![Comment {
             text: "Developer note".to_string(),
@@ -66,6 +68,7 @@ fn create_entry_with_all_fields() {
             purpose: None,
         }],
         source: Some("Test".to_string()),
+        markup: None,
         previous_source: Some("OldTest".to_string()),
         previous_comment: None,
         placeholders: vec![Placeholder {
@@ -306,8 +309,10 @@ fn resource_metadata_format_ids() {
 #[test]
 fn format_extensions_android_xml() {
     let ext = FormatExtension::AndroidXml(AndroidXmlExt {
+        name: None,
         formatted: Some(true),
         product: Some("phone".to_string()),
+        tools_ignore: None,
         xml_comments: vec!["header comment".to_string()],
     });
 
@@ -432,6 +437,8 @@ fn kitchen_sink_ir() {
         "simple".to_string(),
         I18nEntry {
             key: "simple".to_string(),
+            path: None,
+            part: None,
             value: EntryValue::Simple("Hello World".to_string()),
             comments: vec![
                 Comment {
@@ -453,6 +460,7 @@ fn kitchen_sink_ir() {
                 purpose: Some("information".to_string()),
             }],
             source: Some("Hello World".to_string()),
+            markup: None,
             previous_source: Some("Hello".to_string()),
             previous_comment: Some("Old greeting".to_string()),
             placeholders: vec![],
@@ -495,8 +503,10 @@ fn kitchen_sink_ir() {
             resource_type: Some("string".to_string()),
             resource_name: Some("greeting".to_string()),
             format_ext: Some(FormatExtension::AndroidXml(AndroidXmlExt {
+                name: None,
                 formatted: Some(true),
                 product: Some("phone".to_string()),
+                tools_ignore: None,
                 xml_comments: vec![],
             })),
         },
@@ -558,6 +568,7 @@ fn kitchen_sink_ir() {
             source_format: FormatId::Xliff1,
             locale: Some("en".to_string()),
             source_locale: Some("en".to_string()),
+            other_locales: Vec::new(),
             headers: {
                 let mut h = IndexMap::new();
                 h.insert("Content-Type".to_string(), "text/plain".to_string());

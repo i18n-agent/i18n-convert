@@ -178,6 +178,15 @@ fn no_warnings_when_all_features_supported() {
         alternatives: true,
         source_references: true,
         custom_properties: true,
+        nests_keys: false,
+        dots_nest: false,
+        ordinal_plurals: true,
+        plain_messages: false,
+        named_contexts: true,
+        multi_variable_plurals: true,
+        multiple_languages: true,
+        exact_plurals: true,
+        obsolete_entries: true,
     };
 
     let warnings = check_data_loss(&resource, &target_caps);

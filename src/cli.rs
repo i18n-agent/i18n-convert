@@ -19,6 +19,11 @@ pub struct Cli {
     #[arg(short, long)]
     pub out: Option<String>,
 
+    /// Language of the file (e.g. ar, pt-BR), for formats that do not name it.
+    /// In a file with several languages: the one to convert
+    #[arg(short, long)]
+    pub locale: Option<String>,
+
     /// Skip data loss confirmation prompts
     #[arg(long)]
     pub force: bool,

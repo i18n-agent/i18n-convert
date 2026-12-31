@@ -1,5 +1,8 @@
 use super::*;
+use regex::{Captures, Regex};
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::LazyLock;
 
 pub struct Parser;
 pub struct Writer;
@@ -7,21 +10,9 @@ pub struct Writer;
 /// Keys that are stringsdict metadata, not plural categories.
 const META_KEYS: &[&str] = &["NSStringFormatSpecTypeKey", "NSStringFormatValueTypeKey"];
 
-/// Regex pattern for `%#@varname@` references in the format key.
-fn extract_variable_names(pattern: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut remaining = pattern;
-    while let Some(start) = remaining.find("%#@") {
-        let after_prefix = &remaining[start + 3..];
-        if let Some(end) = after_prefix.find('@') {
-            names.push(after_prefix[..end].to_string());
-            remaining = &after_prefix[end + 1..];
-        } else {
-            break;
-        }
-    }
-    names
-}
+/// A variable in the text: `%#@files@`, or `%2$#@files@` for the second argument
+static VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"%(?:(\d+)\$)?#@([^@]*)@").expect("valid regex"));
 
 /// Parse a plist Dictionary representing a single variable's plural rules.
 fn parse_variable_dict(name: &str, dict: &plist::Dictionary) -> Result<PluralVariable, ParseError> {
@@ -82,7 +73,16 @@ fn parse_entry_dict(key: &str, dict: &plist::Dictionary) -> Result<I18nEntry, Pa
         })?
         .to_string();
 
-    let var_names = extract_variable_names(&format_key);
+    // The number of the argument goes to the variable, as in a String Catalog.
+    let mut positions: HashMap<&str, u32> = HashMap::new();
+    let mut var_names = Vec::new();
+    for variable in VARIABLE.captures_iter(&format_key) {
+        let name = variable.get(2).expect("group 2").as_str();
+        let position = variable.get(1).and_then(|n| n.as_str().parse().ok());
+        positions.extend(position.map(|position| (name, position)));
+        var_names.push(name);
+    }
+    let pattern = VARIABLE.replace_all(&format_key, "%#@$2@").into_owned();
 
     // Parse all variable dicts from the entry
     let mut variables = IndexMap::new();
@@ -91,30 +91,36 @@ fn parse_entry_dict(key: &str, dict: &plist::Dictionary) -> Result<I18nEntry, Pa
             continue;
         }
         if let plist::Value::Dictionary(var_dict) = sub_value {
-            let var = parse_variable_dict(sub_key, var_dict)?;
+            let mut var = parse_variable_dict(sub_key, var_dict)?;
+            var.arg_num = positions.get(sub_key.as_str()).copied();
             variables.insert(sub_key.to_string(), var);
         }
     }
 
     // Determine whether this is a single-variable plural or multi-variable plural.
     // Single-variable: format key is exactly `%#@varname@` (one variable, nothing else)
-    let is_single_var = variables.len() == 1
-        && var_names.len() == 1
-        && format_key == format!("%#@{}@", var_names[0]);
+    let is_single_var =
+        variables.len() == 1 && var_names.len() == 1 && pattern == format!("%#@{}@", var_names[0]);
 
-    let value = if is_single_var {
+    let value = if variables.is_empty() {
+        EntryValue::Simple(format_key)
+    } else if is_single_var {
         // Single variable → flatten to EntryValue::Plural
         let var = variables
             .into_values()
             .next()
             .expect("len == 1 checked above");
-        EntryValue::Plural(var.plural_set)
+        let mut set = var.plural_set;
+        // Without the variable, the texts have to say which argument is the number.
+        if let Some(position) = var.arg_num.filter(|position| *position > 1) {
+            for text in set.texts_mut() {
+                *text = with_positions(text, position as usize);
+            }
+        }
+        EntryValue::Plural(set)
     } else {
         // Multi-variable → EntryValue::MultiVariablePlural
-        EntryValue::MultiVariablePlural(MultiVariablePlural {
-            pattern: format_key,
-            variables,
-        })
+        EntryValue::MultiVariablePlural(MultiVariablePlural { pattern, variables })
     };
 
     // Store the format_spec_type in extension for round-trip fidelity.
@@ -153,7 +159,7 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        let plist_value = plist::Value::from_reader_xml(Cursor::new(content))
+        let plist_value = plist::Value::from_reader_xml(Cursor::new(xml_lines(content)))
             .map_err(|e| ParseError::Xml(format!("Failed to parse plist XML: {e}")))?;
 
         let root_dict = plist_value.as_dictionary().ok_or_else(|| {
@@ -204,6 +210,9 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            multi_variable_plurals: true,
+            plain_messages: true,
+            ..Default::default()
         }
     }
 }
@@ -212,88 +221,99 @@ impl FormatParser for Parser {
 
 /// Write a PluralVariable into a plist Dictionary.
 fn write_variable_dict(var: &PluralVariable) -> plist::Dictionary {
+    let specifier = var.format_specifier.as_deref().unwrap_or("d");
+    // A String Catalog calls the number of the variable `%arg`.
+    let argument = match var.arg_num {
+        Some(position) => format!("%{position}${specifier}"),
+        None => format!("%{specifier}"),
+    };
+    let set = &var.plural_set;
+    let forms = [
+        ("zero", set.zero.as_ref()),
+        ("one", set.one.as_ref()),
+        ("two", set.two.as_ref()),
+        ("few", set.few.as_ref()),
+        ("many", set.many.as_ref()),
+        ("other", Some(&set.other)),
+    ];
     let mut dict = plist::Dictionary::new();
     dict.insert(
         "NSStringFormatSpecTypeKey".to_string(),
-        plist::Value::String("NSStringPluralRuleType".to_string()),
+        "NSStringPluralRuleType".into(),
     );
-    dict.insert(
-        "NSStringFormatValueTypeKey".to_string(),
-        plist::Value::String(
-            var.format_specifier
-                .clone()
-                .unwrap_or_else(|| "d".to_string()),
-        ),
-    );
-
-    // Write plural categories in canonical order
-    if let Some(ref zero) = var.plural_set.zero {
-        dict.insert("zero".to_string(), plist::Value::String(zero.clone()));
+    dict.insert("NSStringFormatValueTypeKey".to_string(), specifier.into());
+    for (name, text) in forms {
+        if let Some(text) = text {
+            dict.insert(name.to_string(), text.replace("%arg", &argument).into());
+        }
     }
-    if let Some(ref one) = var.plural_set.one {
-        dict.insert("one".to_string(), plist::Value::String(one.clone()));
-    }
-    if let Some(ref two) = var.plural_set.two {
-        dict.insert("two".to_string(), plist::Value::String(two.clone()));
-    }
-    if let Some(ref few) = var.plural_set.few {
-        dict.insert("few".to_string(), plist::Value::String(few.clone()));
-    }
-    if let Some(ref many) = var.plural_set.many {
-        dict.insert("many".to_string(), plist::Value::String(many.clone()));
-    }
-    dict.insert(
-        "other".to_string(),
-        plist::Value::String(var.plural_set.other.clone()),
-    );
-
     dict
 }
 
-/// Derive a variable name from the entry key for single-variable plurals.
-/// Uses the entry key itself as the variable name.
+/// Name the variable after the key where Foundation can read that. With a dot, a
+/// space or a letter like "ö" in the name it shows the raw format, or crashes.
 fn derive_var_name(key: &str) -> String {
-    key.to_string()
+    let readable = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !key.is_empty() && key.chars().all(readable) {
+        key.to_string()
+    } else {
+        "value".to_string()
+    }
 }
 
-/// Infer the format specifier from the plural text values.
-/// Looks for common printf-style patterns like %d, %lld, %@, %f, etc.
-fn infer_format_specifier(plural_set: &PluralSet) -> String {
-    // Check all non-None values for a format specifier pattern
-    let values: Vec<&str> = [
-        plural_set.zero.as_deref(),
-        plural_set.one.as_deref(),
-        plural_set.two.as_deref(),
-        plural_set.few.as_deref(),
-        plural_set.many.as_deref(),
-        Some(plural_set.other.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+/// The placeholder for a number that Xcode finds in a plural text
+pub(super) static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"%(?:\d+\$)?[-+0#']*\d*(?:\.\d+)?((?:hh|h|ll|l|q|z|t|j)?[diouxXfFeEgGaA])")
+        .expect("valid regex")
+});
 
-    for val in &values {
-        // Look for %lld, %d, %f, %@, %lu, etc.
-        if let Some(pos) = val.find('%') {
-            let after = &val[pos + 1..];
-            // Skip %# (variable references) and %% (literal percent)
-            if after.starts_with('#') || after.starts_with('%') {
-                continue;
-            }
-            // Try to extract the format specifier
-            // Patterns: %d, %lld, %lu, %f, %@, %ld, etc.
-            let spec_chars: String = after
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '@')
-                .collect();
-            if !spec_chars.is_empty() {
-                return spec_chars;
-            }
+/// Any placeholder with its position and its type, and `%%`, which is none
+static ARGUMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"%%|%(?:(\d+)\$)?[-+0#']*\d*(?:\.\d+)?((?:hh|h|ll|l|q|z|t|j)?[@a-zA-Z])")
+        .expect("valid regex")
+});
+
+/// Which argument is the number, and its type: 2 and `lld` for `%@ has %lld
+/// files`. Without a number, `%@` means that it is passed as an object.
+fn number_argument(set: &PluralSet) -> (usize, String) {
+    let forms = [&set.zero, &set.one, &set.two, &set.few, &set.many];
+    let texts = std::iter::once(&set.other).chain(forms.into_iter().flatten());
+    let is_object = |argument: &Captures| argument.get(2).is_some_and(|t| t.as_str() == "@");
+    let is_number = |argument: &Captures| NUMBER.is_match(&argument[0]);
+    let has_position = |argument: &Captures| argument.get(1).is_some();
+    let find = |is_wanted: &dyn Fn(&Captures) -> bool| {
+        texts.clone().find_map(|text| {
+            let arguments = ARGUMENT.captures_iter(text).filter(|a| &a[0] != "%%");
+            let (i, found) = arguments.enumerate().find(|(_, a)| is_wanted(a))?;
+            let position = found.get(1).and_then(|n| n.as_str().parse().ok());
+            Some((position.unwrap_or(i + 1), found[2].to_string()))
+        })
+    };
+    // One form can leave the position to the others.
+    let found = find(&|argument| is_number(argument) && has_position(argument))
+        .or_else(|| find(&is_number))
+        .or_else(|| find(&is_object));
+    found.unwrap_or_else(|| (1, "d".to_string()))
+}
+
+/// Give every placeholder its position, where the number is not the first one.
+fn with_positions(text: &str, number: usize) -> String {
+    let mut others = (1..).filter(|position| *position != number);
+    let mut has_number = false;
+    let add = |argument: &Captures| {
+        let whole = &argument[0];
+        if whole == "%%" || argument.get(1).is_some() {
+            return whole.to_string();
         }
-    }
-
-    // Default to "d" (integer) if we can't detect
-    "d".to_string()
+        let is_number = NUMBER.is_match(whole) && !has_number;
+        has_number |= is_number;
+        let position = match is_number {
+            true => number,
+            false => others.next().expect("numbers do not end"),
+        };
+        format!("%{position}${}", &whole[1..])
+    };
+    ARGUMENT.replace_all(text, add).into_owned()
 }
 
 impl FormatWriter for Writer {
@@ -305,19 +325,27 @@ impl FormatWriter for Writer {
                 EntryValue::Plural(plural_set) => {
                     // Single-variable plural → reconstruct stringsdict structure
                     let var_name = derive_var_name(key);
-                    let format_specifier = infer_format_specifier(plural_set);
+                    let (position, format_specifier) = number_argument(plural_set);
+                    let mut plural_set = plural_set.clone();
+                    let mut key = format!("%#@{var_name}@");
+                    if position > 1 {
+                        key = format!("%{position}$#@{var_name}@");
+                        for text in plural_set.texts_mut() {
+                            *text = with_positions(text, position);
+                        }
+                    }
 
                     let var = PluralVariable {
                         name: var_name.clone(),
                         format_specifier: Some(format_specifier),
                         arg_num: None,
-                        plural_set: plural_set.clone(),
+                        plural_set,
                     };
 
                     let mut dict = plist::Dictionary::new();
                     dict.insert(
                         "NSStringLocalizedFormatKey".to_string(),
-                        plist::Value::String(format!("%#@{var_name}@")),
+                        plist::Value::String(key),
                     );
                     dict.insert(
                         var_name,
@@ -326,10 +354,18 @@ impl FormatWriter for Writer {
                     dict
                 }
                 EntryValue::MultiVariablePlural(mvp) => {
+                    let add_position = |variable: &Captures| {
+                        let name = &variable[2];
+                        match mvp.variables.get(name).and_then(|v| v.arg_num) {
+                            Some(position) => format!("%{position}$#@{name}@"),
+                            None => variable[0].to_string(),
+                        }
+                    };
+                    let key = VARIABLE.replace_all(&mvp.pattern, add_position);
                     let mut dict = plist::Dictionary::new();
                     dict.insert(
                         "NSStringLocalizedFormatKey".to_string(),
-                        plist::Value::String(mvp.pattern.clone()),
+                        plist::Value::String(key.into_owned()),
                     );
                     for (var_name, var) in &mvp.variables {
                         dict.insert(
@@ -357,7 +393,7 @@ impl FormatWriter for Writer {
                 }
             };
 
-            root.insert(key.clone(), plist::Value::Dictionary(entry_dict));
+            root.insert(xml_key(key), plist::Value::Dictionary(entry_dict));
         }
 
         let plist_value = plist::Value::Dictionary(root);
@@ -366,7 +402,7 @@ impl FormatWriter for Writer {
             .to_writer_xml(&mut buf)
             .map_err(|e| WriteError::Serialization(format!("Failed to write plist XML: {e}")))?;
 
-        Ok(buf)
+        finish_xml(buf)
     }
 
     fn capabilities(&self) -> FormatCapabilities {
@@ -377,6 +413,11 @@ impl FormatWriter for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_variable_names(pattern: &str) -> Vec<String> {
+        let variables = VARIABLE.captures_iter(pattern);
+        variables.map(|variable| variable[2].to_string()).collect()
+    }
 
     #[test]
     fn test_extract_variable_names_single() {
@@ -409,7 +450,7 @@ mod tests {
             other: "%d items".to_string(),
             ..Default::default()
         };
-        assert_eq!(infer_format_specifier(&ps), "d");
+        assert_eq!(number_argument(&ps).1, "d");
     }
 
     #[test]
@@ -419,7 +460,7 @@ mod tests {
             other: "%lld items".to_string(),
             ..Default::default()
         };
-        assert_eq!(infer_format_specifier(&ps), "lld");
+        assert_eq!(number_argument(&ps).1, "lld");
     }
 
     #[test]
@@ -429,7 +470,7 @@ mod tests {
             ..Default::default()
         };
         // %@ is Obj-C string format
-        assert_eq!(infer_format_specifier(&ps), "@");
+        assert_eq!(number_argument(&ps).1, "@");
     }
 
     #[test]
@@ -438,7 +479,7 @@ mod tests {
             other: "No format here".to_string(),
             ..Default::default()
         };
-        assert_eq!(infer_format_specifier(&ps), "d");
+        assert_eq!(number_argument(&ps).1, "d");
     }
 
     #[test]

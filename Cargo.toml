@@ -1,6 +1,6 @@
 [package]
 name = "i18n-convert"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Cross-platform localization file format converter"
 license = "MIT"
@@ -21,8 +21,8 @@ regex = "1"
 csv = "1"
 toml = "0.8"
 json5 = "0.4"
-calamine = "0.26"
-rust_xlsxwriter = "0.79"
+calamine = "0.30"
+rust_xlsxwriter = "0.90"
 
 [dev-dependencies]
 pretty_assertions = "1"

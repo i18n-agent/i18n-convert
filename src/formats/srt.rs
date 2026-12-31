@@ -166,6 +166,7 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: true,
+            ..Default::default()
         }
     }
 }

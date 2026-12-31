@@ -1,4 +1,357 @@
+use crate::formats::xcstrings::CATALOG_LANGUAGE;
+use crate::formats::{
+    guess_names, insert_unique, nested_key, position, position_name, same_locale, source_language,
+    split_groups, untangle, FormatWriter, ITEM_SEPARATOR,
+};
 use crate::ir::*;
+use indexmap::IndexMap;
+use regex::Regex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
+
+/// Everything a conversion with this writer would lose.
+pub fn check_conversion(
+    resource: &I18nResource,
+    writer: &(impl FormatWriter + ?Sized),
+) -> Vec<DataLossWarning> {
+    let written = prepare(resource.clone(), writer);
+    let mut warnings = Vec::new();
+
+    let format = resource.metadata.source_format;
+    let is_translated = |entry: &&I18nEntry| !entry.obsolete && !is_untranslated(entry, format);
+    let mut data = Vec::new();
+    let mut untranslated = Vec::new();
+    let mut items = Vec::new();
+    for (key, entry) in &resource.entries {
+        if is_data(entry, format) && !writer.keeps_data_of(format) {
+            data.push(key.clone());
+        }
+        // A list can be written as its items, and an item in its list.
+        let first_item = format!("{key}{}", position_name(0));
+        let is_written = [key, &first_item]
+            .into_iter()
+            .any(|key| written.entries.contains_key(key));
+        if entry.obsolete || is_translated(&entry) || is_written {
+            continue;
+        }
+        let open = key
+            .rfind('[')
+            .filter(|open| position(&key[*open..]).is_some());
+        let list = open.and_then(|open| written.entries.get(&key[..open]));
+        match list.map(|list| &list.value) {
+            Some(EntryValue::Array(_)) => items.push(key.clone()),
+            _ => untranslated.push(key.clone()),
+        }
+    }
+    let has_empty_form = |entry: &&I18nEntry| {
+        matches!(entry.value, EntryValue::Plural(_))
+            && entry.value.texts().iter().any(|text| text.is_empty())
+    };
+    let entries = resource.entries.values().filter(is_translated);
+    let forms: Vec<String> = match writer.capabilities().source_string {
+        true => Vec::new(),
+        false => entries
+            .filter(has_empty_form)
+            .map(|e| e.key.clone())
+            .collect(),
+    };
+    for (keys, what, attribute) in [
+        (
+            data,
+            "are data of the program and no texts, and will be left out",
+            "data",
+        ),
+        (
+            untranslated,
+            "are not translated and will be left out",
+            "untranslated",
+        ),
+        (
+            forms,
+            "have plural forms without a text, which will be left out",
+            "untranslated",
+        ),
+    ] {
+        push_told(&mut warnings, keys, "entries", what, attribute);
+    }
+    let what = "are not translated and will have their source text";
+    push_told(&mut warnings, items, "items of lists", what, "untranslated");
+
+    warnings.extend(check_data_loss(&written, &writer.capabilities()));
+    if !writer.keeps_data_of(format) {
+        let has_variants = |entry: &&I18nEntry| match &entry.format_ext {
+            Some(FormatExtension::QtLinguist(ext)) => !ext.length_variants.is_empty(),
+            _ => false,
+        };
+        let entries = written.entries.values().filter(has_variants);
+        push_warning(
+            &mut warnings,
+            entries.map(|entry| entry.key.clone()).collect(),
+            "shorter variants",
+            WarningSeverity::Error,
+        );
+    }
+    if !writer.keeps_tags_of(resource.metadata.source_format) {
+        let has_tags =
+            |entry: &&I18nEntry| entry.markup.as_ref().is_some_and(Markup::has_hidden_tags);
+        let entries = written.entries.values().filter(has_tags);
+        push_warning(
+            &mut warnings,
+            entries.map(|entry| entry.key.clone()).collect(),
+            "inline tags",
+            WarningSeverity::Error,
+        );
+        let names: Vec<String> = written
+            .entries
+            .values()
+            .filter_map(unknown_reference)
+            .collect();
+        if let Some(first) = names.first() {
+            let refers = |entry: &&I18nEntry| unknown_reference(entry).is_some();
+            let entries = written.entries.values().filter(refers);
+            warnings.push(DataLossWarning {
+                severity: WarningSeverity::Error,
+                message: format!(
+                    "{} entries refer to texts in other files, such as {first}",
+                    names.len()
+                ),
+                affected_keys: entries.map(|entry| entry.key.clone()).collect(),
+                lost_attribute: "references".to_string(),
+                count: names.len(),
+            });
+        }
+    }
+    warnings.extend(writer.content_warnings(&written));
+    warnings
+}
+
+/// A reference to another text that this file does not have
+fn unknown_reference(entry: &I18nEntry) -> Option<String> {
+    let markup = entry.markup.as_ref()?;
+    let mut tags = markup.tags.iter();
+    let tag = tags.find(|t| t.xml.starts_with(['@', '?']) && t.text.as_ref() == Some(&t.xml))?;
+    Some(tag.xml.clone())
+}
+
+/// Take out what the target has no place for: entries that are obsolete, and
+/// those without a translation, whose empty text would hide the source text.
+/// Where it has no lists, each item becomes an entry. A
+/// file in which nothing is translated, such as a `.pot`, is one in its source
+/// language.
+pub fn prepare(mut resource: I18nResource, writer: &(impl FormatWriter + ?Sized)) -> I18nResource {
+    let target = writer.capabilities();
+    if !target.obsolete_entries {
+        resource.entries.retain(|_, entry| !entry.obsolete);
+    }
+    // A catalog written back as a catalog has a place for the lists of Xcode.
+    let is_catalog = resource.metadata.source_format == FormatId::Xcstrings;
+    let keeps_lists = target.arrays || is_catalog && target.multiple_languages;
+    let entries = std::mem::take(&mut resource.entries);
+    resource.entries = if keeps_lists {
+        join_items(entries)
+    } else {
+        let mut items = IndexMap::new();
+        for item in entries.into_values().flat_map(items_of) {
+            insert_unique(&mut items, None, item);
+        }
+        items
+    };
+    let format = resource.metadata.source_format;
+    if !writer.keeps_data_of(format) {
+        resource.entries.retain(|_, entry| !is_data(entry, format));
+    }
+    if target.nests_keys && !target.dots_nest {
+        untangle(&mut resource.entries);
+    }
+    if target.dots_nest && resource.metadata.source_format != FormatId::YamlRails {
+        for entry in resource.entries.values_mut() {
+            let names = entry.path.take().unwrap_or_else(|| guess_names(&entry.key));
+            let names = names.iter().flat_map(|name| split_groups(name));
+            entry.path = Some(names.map(str::to_string).collect());
+        }
+    }
+    if target.source_string {
+        return resource;
+    }
+    let source = source_language(&resource).to_string();
+    let locale = resource.metadata.locale.as_deref();
+    let is_translation = locale.is_some_and(|locale| !same_locale(locale, &source));
+    let is_untranslated = |entry: &I18nEntry| is_untranslated(entry, format);
+    if !is_translation && resource.entries.values().all(is_untranslated) {
+        resource.metadata.locale = Some(source);
+        for entry in resource.entries.values_mut() {
+            use_source(entry);
+        }
+    } else {
+        resource.entries.retain(|_, entry| !is_untranslated(entry));
+    }
+    for entry in resource.entries.values_mut() {
+        if let EntryValue::Plural(set) = &mut entry.value {
+            drop_empty_forms(set);
+        }
+    }
+    resource
+}
+
+/// Take out the forms without a text, where an app would show nothing instead of
+/// the one for most numbers.
+fn drop_empty_forms(set: &mut PluralSet) {
+    let forms = [
+        &mut set.many,
+        &mut set.few,
+        &mut set.two,
+        &mut set.one,
+        &mut set.zero,
+    ];
+    let mut some_text = None;
+    for form in forms {
+        *form = form.take().filter(|text| !text.is_empty());
+        some_text = some_text.or(form.clone());
+    }
+    if let (true, Some(text)) = (set.other.is_empty(), some_text) {
+        set.other = text;
+    }
+}
+
+/// Whether there is no text to show in an app. In a text of several segments, some
+/// can be missing, which XLIFF 2.0 files are read with.
+fn is_untranslated(entry: &I18nEntry, format: FormatId) -> bool {
+    let needs_translation = entry.state == Some(TranslationState::NeedsTranslation);
+    if matches!(format, FormatId::Csv | FormatId::Excel) {
+        return needs_translation;
+    }
+    let is_unfinished = match format {
+        FormatId::Xliff2 => needs_translation,
+        // msgfmt leaves these out.
+        FormatId::Po => entry.flags.iter().any(|flag| flag == "fuzzy"),
+        _ => false,
+    };
+    entry.source.is_some() && (entry.value.is_empty() || is_unfinished)
+}
+
+/// Whether an entry of a `.resx` file is an image or a size
+fn is_data(entry: &I18nEntry, format: FormatId) -> bool {
+    format == FormatId::Resx && entry.translatable == Some(false)
+}
+
+/// The items of a list as entries of their own, `sizes[0]` and `sizes[1]`. A
+/// format with lists makes one of them again.
+fn items_of(mut entry: I18nEntry) -> Vec<I18nEntry> {
+    let EntryValue::Array(texts) = &mut entry.value else {
+        return vec![entry];
+    };
+    let texts = std::mem::take(texts);
+    let source = entry.source.take();
+    let sources = source.as_deref().map(|source| {
+        let sources: Vec<&str> = source.split(ITEM_SEPARATOR).collect();
+        // The list can have fewer items in the source language.
+        (sources, source.replace(ITEM_SEPARATOR, "\n"))
+    });
+    let item = |(position, text): (usize, String)| {
+        let name = position_name(position);
+        let source = sources.as_ref().map(|(sources, all)| {
+            let own = sources.get(position).copied();
+            own.unwrap_or(all).to_string()
+        });
+        I18nEntry {
+            key: format!("{}{name}", entry.key),
+            path: entry.path.clone().map(|names| [names, vec![name]].concat()),
+            value: EntryValue::Simple(text),
+            source,
+            markup: None,
+            ..entry.clone()
+        }
+    };
+    texts.into_iter().enumerate().map(item).collect()
+}
+
+/// Make lists again of what `items_of` took apart. The app takes a list as a
+/// whole, so an item that is not translated gets its source text.
+fn join_items(entries: IndexMap<String, I18nEntry>) -> IndexMap<String, I18nEntry> {
+    let mut lists: HashMap<String, BTreeMap<usize, &I18nEntry>> = HashMap::new();
+    // Names of something else, such as a list with groups in it
+    let mut others: HashSet<String> = HashSet::new();
+    for entry in entries.values() {
+        let nested = nested_key(entry);
+        let is_text = matches!(entry.value, EntryValue::Simple(_))
+            && !entry.markup.as_ref().is_some_and(Markup::has_hidden_tags);
+        // A name can be `[0]`, without a list.
+        for (open, _) in nested.match_indices('[').filter(|(open, _)| *open > 0) {
+            let list = nested[..open].to_string();
+            match position(&nested[open..]).filter(|_| is_text) {
+                Some(position) => {
+                    lists.entry(list).or_default().insert(position, entry);
+                }
+                None => {
+                    others.insert(list);
+                }
+            }
+        }
+        others.insert(nested);
+    }
+    lists.retain(|name, items| items.keys().copied().eq(0..items.len()) && !others.contains(name));
+    if lists.is_empty() {
+        return entries;
+    }
+    // The place of a list is that of its first item.
+    let mut joined: HashMap<&str, Option<I18nEntry>> = HashMap::new();
+    for items in lists.values() {
+        joined.extend(items.values().map(|item| (item.key.as_str(), None)));
+        joined.insert(&items[&0].key, Some(join(items.values().copied())));
+    }
+    let entries = entries.values().filter_map(|entry| {
+        let list = joined.remove(entry.key.as_str());
+        list.unwrap_or_else(|| Some(entry.clone()))
+    });
+    entries.map(|entry| (entry.key.clone(), entry)).collect()
+}
+
+/// One entry with the texts of all items
+fn join<'a>(items: impl Iterator<Item = &'a I18nEntry> + Clone) -> I18nEntry {
+    let is_translated = items.clone().any(|item| !item.value.is_empty());
+    let text = |item: &I18nEntry| match &item.source {
+        Some(source) if is_translated && item.value.is_empty() => source.clone(),
+        _ => item.value.plain_text(),
+    };
+    let sources: Option<Vec<String>> = items.clone().map(|item| item.source.clone()).collect();
+    let texts = items.clone().map(text).collect();
+    let mut list = items.clone().next().expect("a list has items").clone();
+    list.key = list
+        .key
+        .strip_suffix("[0]")
+        .unwrap_or(&list.key)
+        .to_string();
+    if let Some(names) = &mut list.path {
+        names.pop();
+    }
+    list.value = EntryValue::Array(texts);
+    list.source = sources.map(|sources| sources.join(ITEM_SEPARATOR));
+    list
+}
+
+/// Make the source text the text of an entry.
+fn use_source(entry: &mut I18nEntry) {
+    entry.fill_from_source();
+    entry.source = None;
+    entry.state = None;
+    entry.properties.shift_remove("msgid_plural");
+}
+
+/// Formats with their own plurals. A message in one of them is there on purpose.
+const PLAIN_FORMATS: [FormatId; 8] = [
+    FormatId::AndroidXml,
+    FormatId::IosStrings,
+    FormatId::Stringsdict,
+    FormatId::Xcstrings,
+    FormatId::QtLinguist,
+    FormatId::Resx,
+    FormatId::PhpLaravel,
+    FormatId::YamlRails,
+];
+
+static ICU_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\s*[\w.]+\s*,\s*(?:plural|select|selectordinal)\s*,").expect("valid regex")
+});
 
 /// Check for potential data loss when converting an IR resource to a target format.
 /// Compares what the IR contains against what the target format supports.
@@ -9,6 +362,11 @@ pub fn check_data_loss(
     let mut warnings = Vec::new();
 
     let mut plural_keys = Vec::new();
+    let mut exact_keys = Vec::new();
+    let mut ordinal_keys = Vec::new();
+    let mut message_keys = Vec::new();
+    let is_plain =
+        target.plain_messages && !PLAIN_FORMATS.contains(&resource.metadata.source_format);
     let mut array_keys = Vec::new();
     let mut comment_keys = Vec::new();
     let mut context_keys = Vec::new();
@@ -21,22 +379,46 @@ pub fn check_data_loss(
     let mut ref_keys = Vec::new();
     let mut prop_keys = Vec::new();
 
+    // A catalog written back as a catalog keeps everything.
+    let is_same_catalog =
+        target.multiple_languages && resource.metadata.source_format == FormatId::Xcstrings;
+
     for (_, entry) in &resource.entries {
-        if !target.plurals
-            && matches!(
-                entry.value,
-                EntryValue::Plural(_) | EntryValue::MultiVariablePlural(_)
-            )
-        {
+        let keeps_plural = match entry.value {
+            EntryValue::Plural(_) => target.plurals,
+            EntryValue::MultiVariablePlural(_) => target.multi_variable_plurals,
+            _ => true,
+        };
+        if !keeps_plural {
             plural_keys.push(entry.key.clone());
         }
-        if !target.arrays && matches!(entry.value, EntryValue::Array(_)) {
+        let has_exact_form = match &entry.value {
+            EntryValue::Plural(set) => {
+                !set.exact_matches.is_empty() || !set.range_matches.is_empty()
+            }
+            _ => false,
+        };
+        if target.plurals && !target.exact_plurals && has_exact_form {
+            exact_keys.push(entry.key.clone());
+        }
+        let is_ordinal = matches!(&entry.value, EntryValue::Plural(set) if set.ordinal);
+        if target.plurals && !target.ordinal_plurals && is_ordinal {
+            ordinal_keys.push(entry.key.clone());
+        }
+        let mut texts = entry.value.texts().into_iter();
+        if is_plain && texts.any(|text| ICU_MESSAGE.is_match(text)) {
+            message_keys.push(entry.key.clone());
+        }
+        if !target.arrays && !is_same_catalog && matches!(entry.value, EntryValue::Array(_)) {
             array_keys.push(entry.key.clone());
         }
         if !target.comments && !entry.comments.is_empty() {
             comment_keys.push(entry.key.clone());
         }
-        if !target.context && !entry.contexts.is_empty() {
+        let is_lost = |context: &ContextEntry| {
+            !target.named_contexts || context.context_type != ContextType::Disambiguation
+        };
+        if !target.context && entry.contexts.iter().any(is_lost) {
             context_keys.push(entry.key.clone());
         }
         if !target.source_string && entry.source.is_some() {
@@ -60,27 +442,60 @@ pub fn check_data_loss(
         if !target.source_references && !entry.source_references.is_empty() {
             ref_keys.push(entry.key.clone());
         }
-        if !target.custom_properties && !entry.properties.is_empty() {
+        // The other languages of a catalog are reported below. The plural source
+        // text of a PO entry goes with its source text.
+        let mut properties = entry
+            .properties
+            .keys()
+            .filter(|p| !p.starts_with(CATALOG_LANGUAGE) && *p != "msgid_plural");
+        if !target.custom_properties && properties.next().is_some() {
             prop_keys.push(entry.key.clone());
         }
     }
 
-    fn push_warning(
-        warnings: &mut Vec<DataLossWarning>,
-        keys: Vec<String>,
-        attr: &str,
-        sev: WarningSeverity,
-    ) {
-        if !keys.is_empty() {
-            let count = keys.len();
+    if target.nests_keys {
+        let nested: Vec<String> = resource.entries.values().map(nested_key).collect();
+        let mut taken: HashSet<&str> = nested
+            .iter()
+            .flat_map(|key| key.match_indices(['.', '[']).map(|(end, _)| &key[..end]))
+            .collect();
+        let entries = resource.entries.keys().zip(&nested);
+        let keys: Vec<String> = entries
+            .filter(|(_, nested)| !taken.insert(nested))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if let Some(first) = keys.first() {
             warnings.push(DataLossWarning {
-                severity: sev,
-                message: format!("{count} entries have {attr} that will be lost"),
+                severity: WarningSeverity::Error,
+                message: format!(
+                    "{} entries are named like a group of other entries, such as \"{first}\". \
+                     A nested file has no place for both",
+                    keys.len()
+                ),
+                count: keys.len(),
                 affected_keys: keys,
-                lost_attribute: attr.to_string(),
-                count,
+                lost_attribute: "nested names".to_string(),
             });
         }
+    }
+
+    let languages = &resource.metadata.other_locales;
+    if !languages.is_empty() && !is_same_catalog {
+        let read = resource
+            .metadata
+            .locale
+            .as_deref()
+            .unwrap_or("one language");
+        warnings.push(DataLossWarning {
+            severity: WarningSeverity::Error,
+            message: format!(
+                "Only {read} is converted, the file also has {}",
+                languages.join(", ")
+            ),
+            affected_keys: Vec::new(),
+            lost_attribute: "languages".to_string(),
+            count: languages.len(),
+        });
     }
 
     push_warning(
@@ -89,6 +504,41 @@ pub fn check_data_loss(
         "plurals",
         WarningSeverity::Error,
     );
+    if !exact_keys.is_empty() {
+        let count = exact_keys.len();
+        warnings.push(DataLossWarning {
+            severity: WarningSeverity::Error,
+            message: format!(
+                "{count} entries have a plural form for a single number that will be lost"
+            ),
+            affected_keys: exact_keys,
+            lost_attribute: "plural forms".to_string(),
+            count,
+        });
+    }
+    for (keys, what, attribute) in [
+        (
+            ordinal_keys,
+            "have forms for an order (1st, 2nd) that will be read as forms for a number",
+            "plural forms",
+        ),
+        (
+            message_keys,
+            "are ICU messages, which the app will show as they are",
+            "messages",
+        ),
+    ] {
+        if !keys.is_empty() {
+            let count = keys.len();
+            warnings.push(DataLossWarning {
+                severity: WarningSeverity::Error,
+                message: format!("{count} entries {what}"),
+                affected_keys: keys,
+                lost_attribute: attribute.to_string(),
+                count,
+            });
+        }
+    }
     push_warning(&mut warnings, array_keys, "arrays", WarningSeverity::Error);
     push_warning(
         &mut warnings,
@@ -152,4 +602,42 @@ pub fn check_data_loss(
     );
 
     warnings
+}
+
+/// Tell what happens to entries that are not written as they are.
+fn push_told(
+    warnings: &mut Vec<DataLossWarning>,
+    keys: Vec<String>,
+    subject: &str,
+    what: &str,
+    attribute: &str,
+) {
+    if !keys.is_empty() {
+        let count = keys.len();
+        warnings.push(DataLossWarning {
+            severity: WarningSeverity::Warning,
+            message: format!("{count} {subject} {what}"),
+            affected_keys: keys,
+            lost_attribute: attribute.to_string(),
+            count,
+        });
+    }
+}
+
+fn push_warning(
+    warnings: &mut Vec<DataLossWarning>,
+    keys: Vec<String>,
+    attr: &str,
+    sev: WarningSeverity,
+) {
+    if !keys.is_empty() {
+        let count = keys.len();
+        warnings.push(DataLossWarning {
+            severity: sev,
+            message: format!("{count} entries have {attr} that will be lost"),
+            affected_keys: keys,
+            lost_attribute: attr.to_string(),
+            count,
+        });
+    }
 }

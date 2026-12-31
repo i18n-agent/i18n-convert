@@ -151,6 +151,7 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            ..Default::default()
         }
     }
 }
@@ -193,24 +194,10 @@ impl FormatWriter for Writer {
             restore_line_endings(&joined, line_ending)
         } else {
             // Multiple entries without content.* pattern: join all values
-            let texts: Vec<&str> = resource
-                .entries
-                .values()
-                .filter_map(|e| match &e.value {
-                    EntryValue::Simple(s) if !s.is_empty() => Some(s.as_str()),
-                    _ => None,
-                })
-                .collect();
-
-            if texts.len() <= 1 {
-                // Single entry: output directly
-                let text = texts.first().copied().unwrap_or("");
-                restore_line_endings(text, line_ending)
-            } else {
-                // Multiple entries: join with section delimiters
-                let joined = texts.join(&format!("\n{SECTION_DELIMITER}\n"));
-                restore_line_endings(&joined, line_ending)
-            }
+            let texts = resource.entries.values().map(|e| e.value.plain_text());
+            let texts: Vec<String> = texts.filter(|text| !text.is_empty()).collect();
+            let joined = texts.join(&format!("\n{SECTION_DELIMITER}\n"));
+            restore_line_endings(&joined, line_ending)
         };
 
         // Add trailing newline

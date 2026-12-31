@@ -3,7 +3,7 @@
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { execSync } = require("child_process");
+const { execFileSync } = require("child_process");
 const os = require("os");
 
 const VERSION = require("./package.json").version;
@@ -20,6 +20,8 @@ const PLATFORM_MAP = {
   },
   win32: {
     x64: "x86_64-pc-windows-msvc",
+    // Windows runs it there as well.
+    arm64: "x86_64-pc-windows-msvc",
   },
 };
 
@@ -66,20 +68,16 @@ function download(url) {
   });
 }
 
-async function extractTarGz(buffer, destDir) {
-  const tmpFile = path.join(os.tmpdir(), "i18n-convert.tar.gz");
-  fs.writeFileSync(tmpFile, buffer);
-  execSync(`tar xzf "${tmpFile}" -C "${destDir}"`);
-  fs.unlinkSync(tmpFile);
-}
-
-async function extractZip(buffer, destDir) {
-  const tmpFile = path.join(os.tmpdir(), "i18n-convert.zip");
-  fs.writeFileSync(tmpFile, buffer);
-  execSync(
-    `powershell -Command "Expand-Archive -Path '${tmpFile}' -DestinationPath '${destDir}' -Force"`
-  );
-  fs.unlinkSync(tmpFile);
+function extract(archive, dir) {
+  if (os.platform() === "win32") {
+    execFileSync("powershell", [
+      "-NoProfile",
+      "-Command",
+      `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${dir.replace(/'/g, "''")}' -Force`,
+    ]);
+  } else {
+    execFileSync("tar", ["xzf", archive, "-C", dir]);
+  }
 }
 
 async function main() {
@@ -87,32 +85,27 @@ async function main() {
   const url = getDownloadUrl(target);
   const isWindows = os.platform() === "win32";
   const binaryName = isWindows ? "i18n-convert.exe" : "i18n-convert";
-  const binDir = path.join(__dirname, "bin");
+  const binaryPath = path.join(__dirname, "program", binaryName);
 
   console.log(`Downloading i18n-convert v${VERSION} for ${target}...`);
 
+  let dir;
   try {
     const buffer = await download(url);
 
-    if (!fs.existsSync(binDir)) {
-      fs.mkdirSync(binDir, { recursive: true });
+    // Unpacked next to its place and moved there as a whole, so that nobody runs a
+    // half written program.
+    dir = fs.mkdtempSync(path.join(__dirname, "download-"));
+    const archive = path.join(dir, isWindows ? "archive.zip" : "archive.tar.gz");
+    fs.writeFileSync(archive, buffer);
+    extract(archive, dir);
+    const extracted = path.join(dir, binaryName);
+    if (!fs.existsSync(extracted)) {
+      throw new Error(`${binaryName} is not in ${url}`);
     }
-
-    if (isWindows) {
-      await extractZip(buffer, binDir);
-    } else {
-      await extractTarGz(buffer, binDir);
-    }
-
-    const binaryPath = path.join(binDir, binaryName);
-
-    if (!fs.existsSync(binaryPath)) {
-      throw new Error(`Binary not found after extraction: ${binaryPath}`);
-    }
-
-    if (!isWindows) {
-      fs.chmodSync(binaryPath, 0o755);
-    }
+    fs.chmodSync(extracted, 0o755);
+    fs.mkdirSync(path.dirname(binaryPath), { recursive: true });
+    fs.renameSync(extracted, binaryPath);
 
     console.log(`Successfully installed i18n-convert v${VERSION}`);
   } catch (error) {
@@ -120,7 +113,11 @@ async function main() {
     console.error(
       "You can install manually from: https://github.com/i18n-agent/i18n-convert/releases"
     );
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 }
 

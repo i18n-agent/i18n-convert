@@ -65,7 +65,8 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        let mut reader = Reader::from_reader(content);
+        let content = xml_lines(content);
+        let mut reader = Reader::from_reader(&*content);
         reader.config_mut().trim_text(false);
 
         let mut metadata = ResourceMetadata {
@@ -161,11 +162,11 @@ impl FormatParser for Parser {
                             // Accumulate schema text if needed
                         }
                         _ => {
-                            let t = e.unescape().unwrap_or_default().to_string();
-                            text_buf.push_str(&t);
+                            text_buf.push_str(&event_text(e)?);
                         }
                     }
                 }
+                Ok(Event::CData(ref e)) => text_buf.push_str(&String::from_utf8_lossy(e)),
                 Ok(Event::End(ref e)) => {
                     let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                     let local_name = tag_name.split(':').next_back().unwrap_or(&tag_name);
@@ -223,21 +224,26 @@ impl FormatParser for Parser {
                                         }
                                     }
 
-                                    let format_ext =
-                                        if data.type_name.is_some() || data.mimetype.is_some() {
-                                            Some(FormatExtension::Resx(ResxExt {
-                                                type_name: data.type_name,
-                                                mimetype: data.mimetype,
-                                                schema: None,
-                                            }))
-                                        } else {
-                                            None
-                                        };
+                                    // Windows Forms keeps sizes, icons and the names of
+                                    // its controls (">>button1.Name") here too.
+                                    let is_typed =
+                                        data.type_name.is_some() || data.mimetype.is_some();
+                                    let is_text = !is_typed && !data.name.starts_with(">>");
+                                    let format_ext = if is_typed {
+                                        Some(FormatExtension::Resx(ResxExt {
+                                            type_name: data.type_name,
+                                            mimetype: data.mimetype,
+                                            schema: None,
+                                        }))
+                                    } else {
+                                        None
+                                    };
 
                                     let entry = I18nEntry {
                                         key: data.name.clone(),
                                         value: EntryValue::Simple(data.value),
                                         comments,
+                                        translatable: (!is_text).then_some(false),
                                         format_ext,
                                         ..Default::default()
                                     };
@@ -280,7 +286,9 @@ impl FormatParser for Parser {
             inline_markup: false,
             alternatives: false,
             source_references: false,
-            custom_properties: true,
+            custom_properties: false,
+            plain_messages: true,
+            ..Default::default()
         }
     }
 }
@@ -339,11 +347,15 @@ impl FormatWriter for Writer {
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         drop(writer);
-        Ok(buf)
+        finish_xml(buf)
     }
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
+    }
+
+    fn keeps_data_of(&self, source: FormatId) -> bool {
+        source == FormatId::Resx
     }
 }
 
@@ -383,7 +395,7 @@ impl Writer {
         entry: &I18nEntry,
     ) -> Result<(), WriteError> {
         let mut data_start = BytesStart::new("data");
-        data_start.push_attribute(("name", entry.key.as_str()));
+        push_text_attr(&mut data_start, "name", &entry.key);
         data_start.push_attribute(("xml:space", "preserve"));
 
         // Add type and mimetype from entry extension
@@ -401,36 +413,14 @@ impl Writer {
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         // <value>
-        let text = match &entry.value {
-            EntryValue::Simple(s) => s.clone(),
-            _ => String::new(),
-        };
+        let text = entry.value.plain_text();
 
-        writer
-            .write_event(Event::Start(BytesStart::new("value")))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
-        writer
-            .write_event(Event::Text(BytesText::new(&text)))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("value")))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
+        write_plain_element(writer, BytesStart::new("value"), &text)?;
 
-        // <comment> (first developer comment)
-        for comment in &entry.comments {
-            if !comment.text.is_empty() {
-                writer
-                    .write_event(Event::Start(BytesStart::new("comment")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(&comment.text)))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("comment")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                // RESX only supports one comment per data element
-                break;
-            }
+        // A data element has one comment
+        let comment = all_comments(entry);
+        if !comment.is_empty() {
+            write_plain_element(writer, BytesStart::new("comment"), &comment)?;
         }
 
         // </data>

@@ -589,3 +589,51 @@ fn write_simple_string_entry() {
     assert!(output_str.contains("Hello, World!"));
     assert!(output_str.contains("NSStringLocalizedFormatKey"));
 }
+
+/// The variable name and number format written for a plural entry.
+fn written_variable(key: &str, other: &str) -> (String, String) {
+    let entry = I18nEntry {
+        key: key.to_string(),
+        value: EntryValue::Plural(PluralSet {
+            one: Some("one".to_string()),
+            other: other.to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let resource = I18nResource {
+        metadata: ResourceMetadata::default(),
+        entries: IndexMap::from([(key.to_string(), entry)]),
+    };
+    let bytes = Writer.write(&resource).unwrap();
+    let root: plist::Dictionary = plist::from_bytes(&bytes).unwrap();
+    let written = root[key].as_dictionary().unwrap();
+    let format = written["NSStringLocalizedFormatKey"].as_string().unwrap();
+    let (_, name) = format.strip_suffix('@').unwrap().split_once("#@").unwrap();
+    let variable = written[name].as_dictionary().unwrap();
+    let kind = variable["NSStringFormatValueTypeKey"].as_string().unwrap();
+    (name.to_string(), kind.to_string())
+}
+
+#[test]
+fn variable_names_are_ones_foundation_can_read() {
+    // With any other character, Foundation shows the raw format or crashes.
+    for key in ["home.items", "%d files", "größe", "a-b", "mail me@home"] {
+        assert_eq!(written_variable(key, "%d").0, "value", "{key}");
+    }
+    assert_eq!(written_variable("item_count2", "%d").0, "item_count2");
+}
+
+#[test]
+fn the_number_format_comes_from_the_placeholder() {
+    for (text, kind) in [
+        ("%d files", "d"),
+        ("%1$lld files", "lld"),
+        ("%@ has %2$lu files", "lu"),
+        ("100% of %d", "d"),
+        ("%.1f km", "f"),
+        ("many files", "d"),
+    ] {
+        assert_eq!(written_variable("k", text).1, kind, "{text}");
+    }
+}

@@ -9,6 +9,55 @@ pub enum EntryValue {
     MultiVariablePlural(MultiVariablePlural),
 }
 
+impl EntryValue {
+    /// All texts
+    pub fn texts(&self) -> Vec<&String> {
+        match self {
+            EntryValue::Simple(text) => vec![text],
+            EntryValue::Array(texts) => texts.iter().collect(),
+            EntryValue::Plural(set) => set.texts(),
+            EntryValue::Select(select) => select.cases.values().collect(),
+            EntryValue::MultiVariablePlural(plural) => {
+                let variables = plural.variables.values();
+                let forms = variables.flat_map(|variable| variable.plural_set.texts());
+                std::iter::once(&plural.pattern).chain(forms).collect()
+            }
+        }
+    }
+
+    /// All texts, to change them
+    pub fn texts_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            EntryValue::Simple(text) => vec![text],
+            EntryValue::Array(texts) => texts.iter_mut().collect(),
+            EntryValue::Plural(set) => set.texts_mut(),
+            EntryValue::Select(select) => select.cases.values_mut().collect(),
+            EntryValue::MultiVariablePlural(plural) => {
+                let variables = plural.variables.values_mut();
+                let forms = variables.flat_map(|variable| variable.plural_set.texts_mut());
+                std::iter::once(&mut plural.pattern).chain(forms).collect()
+            }
+        }
+    }
+
+    /// The one text for a format that has no place for the others: for plurals,
+    /// it is the text for most numbers.
+    pub fn plain_text(&self) -> String {
+        match self {
+            EntryValue::Simple(text) => text.clone(),
+            EntryValue::Plural(set) => set.other.clone(),
+            EntryValue::Array(texts) => texts.join(", "),
+            EntryValue::Select(set) => set.cases.get("other").cloned().unwrap_or_default(),
+            EntryValue::MultiVariablePlural(text) => text.pattern.clone(),
+        }
+    }
+
+    /// Whether it has no text at all, which is how an untranslated entry looks.
+    pub fn is_empty(&self) -> bool {
+        self.texts().into_iter().all(String::is_empty)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluralSet {
     pub zero: Option<String>,
@@ -35,6 +84,36 @@ impl Default for PluralSet {
             range_matches: Vec::new(),
             ordinal: false,
         }
+    }
+}
+
+impl PluralSet {
+    /// All forms
+    pub fn texts(&self) -> Vec<&String> {
+        let names = [&self.zero, &self.one, &self.two, &self.few, &self.many];
+        let names = names.into_iter().flatten().chain([&self.other]);
+        let ranges = self.range_matches.iter().map(|range| &range.value);
+        names
+            .chain(self.exact_matches.values())
+            .chain(ranges)
+            .collect()
+    }
+
+    /// All forms, to change them
+    pub fn texts_mut(&mut self) -> Vec<&mut String> {
+        let names = [
+            &mut self.zero,
+            &mut self.one,
+            &mut self.two,
+            &mut self.few,
+            &mut self.many,
+        ];
+        let names = names.into_iter().flatten().chain([&mut self.other]);
+        let ranges = self.range_matches.iter_mut().map(|range| &mut range.value);
+        names
+            .chain(self.exact_matches.values_mut())
+            .chain(ranges)
+            .collect()
     }
 }
 

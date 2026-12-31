@@ -7,92 +7,59 @@ pub struct Writer;
 // Parser helpers
 // ---------------------------------------------------------------------------
 
-/// Unescape an iOS .strings value: handles \", \\, \n, \t, and \UXXXX.
-fn unescape_strings_value(s: &str) -> String {
+/// Unescape a key or value of a .strings file: C escapes and \UXXXX. Any other
+/// escaped character stands for itself, as in Apple's own parser.
+fn unescape_strings_value(s: &str) -> Result<String, ParseError> {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let mut chars = s.chars();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.peek() {
-                Some(&'"') => {
-                    chars.next();
-                    out.push('"');
-                }
-                Some(&'\\') => {
-                    chars.next();
-                    out.push('\\');
-                }
-                Some(&'n') => {
-                    chars.next();
-                    out.push('\n');
-                }
-                Some(&'t') => {
-                    chars.next();
-                    out.push('\t');
-                }
-                Some(&'U') | Some(&'u') => {
-                    let u_char = *chars.peek().expect("already matched U/u");
-                    chars.next(); // consume U/u
-                                  // Read exactly 4 hex digits (Apple .strings standard)
-                    let mut hex = String::new();
-                    for _ in 0..4 {
-                        match chars.peek() {
-                            Some(&c) if c.is_ascii_hexdigit() => {
-                                hex.push(c);
-                                chars.next();
-                            }
-                            _ => break,
-                        }
-                    }
-                    // If we got exactly 4 digits and the value is 0000-001F
-                    // (indicating an extended codepoint like \U0001F600),
-                    // try to read 4 more hex digits for 8-digit form.
-                    if hex.len() == 4 {
-                        if let Ok(short_val) = u32::from_str_radix(&hex, 16) {
-                            if short_val <= 0x001F {
-                                // Likely an 8-digit Unicode escape
-                                let mut ext_hex = String::new();
-                                for _ in 0..4 {
-                                    match chars.peek() {
-                                        Some(&c) if c.is_ascii_hexdigit() => {
-                                            ext_hex.push(c);
-                                            chars.next();
-                                        }
-                                        _ => break,
-                                    }
-                                }
-                                if !ext_hex.is_empty() {
-                                    hex.push_str(&ext_hex);
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(unicode_char) = char::from_u32(code) {
-                            out.push(unicode_char);
-                        } else {
-                            out.push('\\');
-                            out.push(u_char);
-                            out.push_str(&hex);
-                        }
-                    } else {
-                        out.push('\\');
-                        out.push(u_char);
-                        out.push_str(&hex);
-                    }
-                }
-                Some(&other) => {
-                    chars.next();
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('a') => out.push('\u{7}'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('v') => out.push('\u{b}'),
+            Some(first @ '0'..='7') => {
+                let more = chars.as_str().bytes().take(2);
+                let count = more.take_while(|b| (b'0'..=b'7').contains(b)).count();
+                let digits = format!("{first}{}", &chars.as_str()[..count]);
+                chars = chars.as_str()[count..].chars();
+                // The upper half is in the encoding of NeXTSTEP.
+                let code = u8::from_str_radix(&digits, 8).ok().filter(u8::is_ascii);
+                let unknown = || format!("cannot read the escape \\{digits}");
+                out.push(
+                    code.ok_or_else(|| ParseError::InvalidFormat(unknown()))?
+                        .into(),
+                );
+            }
+            Some(escape @ ('U' | 'u')) => {
+                // Also \U0001F600, which has eight digits
+                let long = chars
+                    .as_str()
+                    .get(..8)
+                    .filter(|digits| digits.starts_with("00"));
+                let long = long.and_then(|digits| u32::from_str_radix(digits, 16).ok());
+                let long = long.filter(|code| *code > 0xFFFF).and_then(char::from_u32);
+                if let Some(character) = long {
+                    chars.nth(7);
+                    out.push(character);
+                } else if let Some(character) = read_utf16_escape(&mut chars) {
+                    out.push(character);
+                } else {
+                    out.extend(['\\', escape]);
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Escape a string for iOS .strings output: escapes ", \, newlines, tabs.
@@ -104,6 +71,7 @@ fn escape_strings_value(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
             other => out.push(other),
         }
     }
@@ -123,19 +91,18 @@ fn escape_strings_value(s: &str) -> String {
 /// - // single-line comments (less common but valid)
 fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
     let mut entries = IndexMap::new();
-    let mut pending_comment: Option<String> = None;
+    let mut comments: Vec<Comment> = Vec::new();
+    let comment = |text: &str| Comment {
+        text: text.trim().to_string(),
+        role: CommentRole::General,
+        priority: None,
+        annotates: None,
+    };
 
     let mut chars = content.chars().peekable();
 
     loop {
-        // Skip whitespace (spaces, tabs, newlines)
-        while let Some(&ch) = chars.peek() {
-            if ch.is_whitespace() {
-                chars.next();
-            } else {
-                break;
-            }
-        }
+        let has_blank_line = skip_space(&mut chars);
 
         // Check if we've reached the end
         if chars.peek().is_none() {
@@ -146,6 +113,9 @@ fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
 
         // Block comment: /* ... */
         if ch == '/' {
+            if has_blank_line {
+                comments.clear();
+            }
             chars.next();
             match chars.peek() {
                 Some(&'*') => {
@@ -170,20 +140,17 @@ fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
                             "Unterminated block comment".to_string(),
                         ));
                     }
-                    pending_comment = Some(comment_text.trim().to_string());
+                    comments.push(comment(&comment_text));
                     continue;
                 }
                 Some(&'/') => {
                     // Single-line comment: // ...
                     chars.next(); // consume second '/'
                     let mut comment_text = String::new();
-                    for c in chars.by_ref() {
-                        if c == '\n' {
-                            break;
-                        }
+                    while let Some(c) = chars.next_if(|c| *c != '\n') {
                         comment_text.push(c);
                     }
-                    pending_comment = Some(comment_text.trim().to_string());
+                    comments.push(comment(&comment_text));
                     continue;
                 }
                 _ => {
@@ -195,78 +162,38 @@ fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
         }
 
         // Key-value pair: "key" = "value";
-        if ch == '"' {
-            chars.next(); // consume opening quote
-            let key = parse_quoted_string(&mut chars)?;
-
-            // Skip whitespace
-            skip_whitespace(&mut chars);
-
-            // Expect '='
-            match chars.next() {
-                Some('=') => {}
-                other => {
-                    return Err(ParseError::InvalidFormat(format!(
-                        "Expected '=' after key \"{key}\", got {other:?}"
-                    )));
-                }
+        let key = read_token(&mut chars)?;
+        skip_space(&mut chars);
+        match chars.next() {
+            Some('=') => {}
+            other => {
+                return Err(ParseError::InvalidFormat(format!(
+                    "Expected '=' after key \"{key}\", got {other:?}"
+                )));
             }
-
-            // Skip whitespace
-            skip_whitespace(&mut chars);
-
-            // Expect '"'
-            match chars.next() {
-                Some('"') => {}
-                other => {
-                    return Err(ParseError::InvalidFormat(format!(
-                        "Expected '\"' to start value for key \"{key}\", got {other:?}"
-                    )));
-                }
+        }
+        skip_space(&mut chars);
+        let value = read_token(&mut chars)?;
+        skip_space(&mut chars);
+        match chars.next() {
+            Some(';') => {}
+            other => {
+                return Err(ParseError::InvalidFormat(format!(
+                    "Expected ';' after value for key \"{key}\", got {other:?}"
+                )));
             }
-
-            let raw_value = parse_quoted_string(&mut chars)?;
-
-            // Skip whitespace
-            skip_whitespace(&mut chars);
-
-            // Expect ';'
-            match chars.next() {
-                Some(';') => {}
-                other => {
-                    return Err(ParseError::InvalidFormat(format!(
-                        "Expected ';' after value for key \"{key}\", got {other:?}"
-                    )));
-                }
-            }
-
-            let value = unescape_strings_value(&raw_value);
-
-            let mut entry = I18nEntry {
-                key: key.clone(),
-                value: EntryValue::Simple(value),
-                ..Default::default()
-            };
-
-            if let Some(comment_text) = pending_comment.take() {
-                if !comment_text.is_empty() {
-                    entry.comments.push(Comment {
-                        text: comment_text,
-                        role: CommentRole::General,
-                        priority: None,
-                        annotates: None,
-                    });
-                }
-            }
-
-            entries.insert(key, entry);
-            continue;
         }
 
-        // Unexpected character
-        return Err(ParseError::InvalidFormat(format!(
-            "Unexpected character: '{ch}'"
-        )));
+        let entry = I18nEntry {
+            key: key.clone(),
+            value: EntryValue::Simple(value),
+            comments: std::mem::take(&mut comments)
+                .into_iter()
+                .filter(|comment| !comment.text.is_empty())
+                .collect(),
+            ..Default::default()
+        };
+        entries.insert(key, entry);
     }
 
     Ok(I18nResource {
@@ -276,6 +203,23 @@ fn parse_strings(content: &str) -> Result<I18nResource, ParseError> {
         },
         entries,
     })
+}
+
+/// Read a key or a value. One word needs no quotes, as in `CFBundleName = "x";`.
+fn read_token(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<String, ParseError> {
+    if chars.next_if_eq(&'"').is_some() {
+        return unescape_strings_value(&parse_quoted_string(chars)?);
+    }
+    let is_word = |c: &char| c.is_ascii_alphanumeric() || "_$/:.-".contains(*c);
+    let word: String = std::iter::from_fn(|| chars.next_if(is_word)).collect();
+    if word.is_empty() {
+        let problem = match chars.peek() {
+            Some(c) => format!("Unexpected character: '{c}'"),
+            None => "Unexpected end of the file".to_string(),
+        };
+        return Err(ParseError::InvalidFormat(problem));
+    }
+    Ok(word)
 }
 
 /// Parse the content of a quoted string (after the opening `"`).
@@ -313,16 +257,6 @@ fn parse_quoted_string(
     }
 }
 
-fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::Chars>) {
-    while let Some(&ch) = chars.peek() {
-        if ch == ' ' || ch == '\t' {
-            chars.next();
-        } else {
-            break;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Writer helpers
 // ---------------------------------------------------------------------------
@@ -339,7 +273,8 @@ fn write_strings(resource: &I18nResource) -> String {
 
         // Write comment if present
         for comment in &entry.comments {
-            out.push_str(&format!("/* {} */\n", comment.text));
+            // `*/` inside the comment would end it early.
+            out.push_str(&format!("/* {} */\n", comment.text.replace("*/", "* /")));
         }
 
         // Write key = value
@@ -380,8 +315,9 @@ impl FormatParser for Parser {
             return Confidence::Definite;
         }
         if let Ok(s) = std::str::from_utf8(content) {
-            // Pattern: "key" = "value";
-            if s.contains("\" = \"") && s.contains(';') {
+            // Pattern: "key" = "value"; which a text in another format can have too
+            let looks_like_it = s.contains("\" = \"") && s.contains(';');
+            if looks_like_it && parse_strings(s).is_ok() {
                 return Confidence::High;
             }
         }
@@ -411,6 +347,8 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            plain_messages: true,
+            ..Default::default()
         }
     }
 }

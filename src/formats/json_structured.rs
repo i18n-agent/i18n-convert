@@ -16,7 +16,7 @@ impl FormatParser for Parser {
         if s.contains("\"@@locale\"") {
             return Confidence::None;
         }
-        if s.contains("\"sourceLanguage\"") && s.contains("\"strings\"") {
+        if xcstrings::is_catalog(content) {
             return Confidence::None;
         }
         // Try to parse as JSON for structural analysis
@@ -29,12 +29,10 @@ impl FormatParser for Parser {
                 // Valid JSON object with no competing format signals
                 return Confidence::High;
             }
+            return Confidence::None;
         }
-        // Fallback: looks like JSON but didn't fully parse
-        if s.trim_start().starts_with('{') {
-            return Confidence::Low;
-        }
-        Confidence::None
+        // It didn't fully parse, and the parser tells why
+        Confidence::Low
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
@@ -49,21 +47,21 @@ impl FormatParser for Parser {
             .ok_or_else(|| ParseError::InvalidFormat("Root must be a JSON object".to_string()))?;
 
         let mut entries = IndexMap::new();
-        flatten_object(obj, &mut String::new(), &mut entries);
+        flatten_object(obj, "", &mut entries);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
                 source_format: FormatId::JsonStructured,
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
     fn capabilities(&self) -> FormatCapabilities {
         FormatCapabilities {
             plurals: false,
-            arrays: false,
+            arrays: true,
             comments: false,
             context: false,
             source_string: false,
@@ -77,6 +75,8 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            ..Default::default()
         }
     }
 }
@@ -109,19 +109,15 @@ fn has_plural_key_pairs(obj: &serde_json::Map<String, serde_json::Value>) -> boo
 /// Recursively flatten a JSON object into dot-separated keys with simple string values.
 fn flatten_object(
     obj: &serde_json::Map<String, serde_json::Value>,
-    prefix: &mut String,
+    prefix: &str,
     entries: &mut IndexMap<String, I18nEntry>,
 ) {
     for (key, value) in obj {
-        let full_key = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let full_key = join_key(prefix, key);
 
         match value {
             serde_json::Value::Object(nested) => {
-                flatten_object(nested, &mut full_key.clone(), entries);
+                flatten_object(nested, &full_key, entries);
             }
             serde_json::Value::String(s) => {
                 entries.insert(
@@ -156,8 +152,21 @@ fn flatten_object(
                     },
                 );
             }
-            // Arrays and null are skipped (structured JSON i18n files use strings)
-            _ => {}
+            serde_json::Value::Array(items) => match json_list(items) {
+                Ok(texts) => {
+                    entries.insert(
+                        full_key.clone(),
+                        I18nEntry {
+                            key: full_key,
+                            value: EntryValue::Array(texts),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Err(group) => flatten_object(&group, &full_key, entries),
+            },
+            // No text
+            serde_json::Value::Null => {}
         }
     }
 }
@@ -166,20 +175,25 @@ impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
         let mut root = serde_json::Map::new();
 
-        for (_, entry) in &resource.entries {
-            let value_str = match &entry.value {
-                EntryValue::Simple(s) => s.clone(),
-                // For non-simple values, use a reasonable string representation
-                EntryValue::Plural(ps) => ps.other.clone(),
-                EntryValue::Array(arr) => arr.join(", "),
-                EntryValue::Select(ss) => ss.cases.get("other").cloned().unwrap_or_default(),
-                EntryValue::MultiVariablePlural(mvp) => mvp.pattern.clone(),
+        for (key, entry) in to_nested(resource) {
+            let value = match &entry.value {
+                EntryValue::Simple(s) => serde_json::Value::from(s.as_str()),
+                EntryValue::Array(texts) => serde_json::Value::from(texts.as_slice()),
+                // For other values, use a reasonable string representation
+                EntryValue::Plural(ps) => serde_json::Value::from(ps.other.as_str()),
+                EntryValue::Select(ss) => {
+                    serde_json::Value::from(ss.cases.get("other").cloned().unwrap_or_default())
+                }
+                EntryValue::MultiVariablePlural(mvp) => {
+                    serde_json::Value::from(mvp.pattern.as_str())
+                }
             };
 
-            insert_nested(&mut root, &entry.key, serde_json::Value::String(value_str));
+            insert_nested(&mut root, &split_key(&key), value);
         }
 
-        let json = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        let root = restore_lists(serde_json::Value::Object(root));
+        let json = serde_json::to_string_pretty(&root)
             .map_err(|e| WriteError::Serialization(format!("{e}")))?;
 
         // Ensure trailing newline
@@ -195,15 +209,14 @@ impl FormatWriter for Writer {
     }
 }
 
-/// Insert a value into a nested JSON map using a dot-separated key path.
-/// e.g., "common.greeting" → {"common": {"greeting": value}}
+/// Insert a value into a nested JSON map using the names of its groups and its own.
+/// e.g., "common", "greeting" → {"common": {"greeting": value}}
 fn insert_nested(
     root: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
+    parts: &[String],
     value: serde_json::Value,
 ) {
-    let parts: Vec<&str> = key.split('.').collect();
-    if parts.len() == 1 {
+    if let [key] = parts {
         if let Some(existing) = root.get(key) {
             if existing.is_object() {
                 let obj = root.get_mut(key).unwrap().as_object_mut().unwrap();
@@ -233,6 +246,6 @@ fn insert_nested(
         current = entry.as_object_mut().unwrap();
     }
 
-    let leaf_key = parts[parts.len() - 1];
+    let leaf_key = &parts[parts.len() - 1];
     current.insert(leaf_key.to_string(), value);
 }

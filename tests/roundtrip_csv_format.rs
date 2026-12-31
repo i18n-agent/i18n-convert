@@ -491,3 +491,72 @@ fn parse_csv_with_bom() {
         other => panic!("Expected CsvExt, got {other:?}"),
     }
 }
+
+#[test]
+fn names_the_other_language_columns_and_reads_the_one_asked_for() {
+    let csv = b"key,en,de,zh-Hant,comment\nhello,Hello,Hallo,\xe4\xbd\xa0\xe5\xa5\xbd,greeting\n";
+    let text = |r: &I18nResource| match &r.entries["hello"].value {
+        EntryValue::Simple(s) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    let english = Parser.parse(csv).unwrap();
+    assert_eq!(text(&english), "Hello");
+    assert_eq!(english.metadata.other_locales, ["de", "zh-Hant"]);
+
+    let german = Parser.parse_locale(csv, "de").unwrap();
+    assert_eq!(text(&german), "Hallo");
+    assert_eq!(german.metadata.locale.as_deref(), Some("de"));
+    assert_eq!(german.metadata.other_locales, ["en", "zh-Hant"]);
+
+    let error = Parser.parse_locale(csv, "ja").unwrap_err().to_string();
+    assert!(error.contains("ja") && error.contains("de"), "{error}");
+}
+
+#[test]
+fn a_file_without_language_columns_takes_the_language_it_is_given() {
+    let csv = b"key,value\nhello,Hallo\n";
+    let german = Parser.parse_locale(csv, "de").unwrap();
+    assert_eq!(german.metadata.locale.as_deref(), Some("de"));
+    assert!(german.metadata.other_locales.is_empty());
+}
+
+#[test]
+fn a_column_is_a_language_only_if_its_name_is_one() {
+    for (header, languages) in [
+        ("No,key,en,de", vec!["en", "de"]),
+        ("key,UI,en", vec!["en"]),
+        ("key,to_do,EN,NO", vec!["EN", "NO"]),
+        ("key,En,It is,De", vec!["En", "De"]),
+        (
+            "key,no,no-NO,pt_br,zh-Hant,es-419,mi",
+            vec!["no", "no-NO", "pt_br", "zh-Hant", "es-419", "mi"],
+        ),
+        ("key,ref,url,max,fil", vec!["fil"]),
+    ] {
+        let row = header.split(',').map(|_| "x").collect::<Vec<_>>().join(",");
+        let resource = Parser
+            .parse(format!("{header}\n{row}\n").as_bytes())
+            .unwrap();
+        let mut found = resource.metadata.other_locales.clone();
+        found.insert(0, resource.metadata.locale.unwrap_or_default());
+        assert_eq!(found, languages, "{header}");
+    }
+}
+
+#[test]
+fn a_table_from_a_european_excel_has_semicolons() {
+    let csv = b"key;en;de\nhello;\"Hello; you\";Hallo, du\n";
+    let german = Parser.parse_locale(csv, "de").unwrap();
+    assert_eq!(
+        german.entries["hello"].value,
+        EntryValue::Simple("Hallo, du".into())
+    );
+    let written = String::from_utf8(Writer.write(&german).unwrap()).unwrap();
+    assert_eq!(written, "key;de\nhello;Hallo, du\n");
+    // A semicolon in a name of a column does not count.
+    let csv = b"key,en;US,de\nhello,Hello,Hallo\n";
+    assert_eq!(
+        Parser.parse(csv).unwrap().metadata.locale.as_deref(),
+        Some("de")
+    );
+}

@@ -259,3 +259,11 @@ fn writer_produces_valid_xml() {
     assert!(xml_str.contains("xml:space=\"preserve\""));
     assert!(xml_str.contains("<value>Hello, World!</value>"));
 }
+
+#[test]
+fn what_is_no_text_is_not_for_translation() {
+    let file = r#"<root><data name="b.Text"><value>Save</value></data><data name="b.Size" type="System.Drawing.Size, System.Drawing"><value>75, 23</value></data><data name="&gt;&gt;b.Name"><value>button1</value></data><data name="icon" mimetype="application/x-microsoft.net.object.bytearray.base64"><value>AAEC</value></data></root>"#;
+    let resource = resx::Parser.parse(file.as_bytes()).unwrap();
+    let flags: Vec<Option<bool>> = resource.entries.values().map(|e| e.translatable).collect();
+    assert_eq!(flags, [None, Some(false), Some(false), Some(false)]);
+}

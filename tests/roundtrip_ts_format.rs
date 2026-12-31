@@ -480,7 +480,7 @@ fn capabilities_are_correct() {
     assert!(caps.plurals);
     assert!(caps.comments);
     assert!(caps.nested_keys);
-    assert!(!caps.arrays);
+    assert!(caps.arrays);
     assert!(!caps.context);
     assert!(!caps.source_string);
 }

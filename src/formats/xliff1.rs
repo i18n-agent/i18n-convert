@@ -17,8 +17,6 @@ enum ParseState {
     File,
     Body,
     TransUnit,
-    Source,
-    Target,
     Note,
     ContextGroup,
     Context,
@@ -29,8 +27,9 @@ enum ParseState {
 #[derive(Debug, Default)]
 struct TransUnitBuilder {
     id: String,
-    source: String,
-    target: Option<String>,
+    source: InlineText,
+    target: Option<InlineText>,
+    seg_source: Option<String>,
     target_state: Option<String>,
     target_state_qualifier: Option<String>,
     approved: Option<bool>,
@@ -141,6 +140,8 @@ fn map_context_type(ct: &str) -> ContextType {
         "sourcefile" => ContextType::SourceFile,
         "linenumber" => ContextType::LineNumber,
         "element" => ContextType::Element,
+        "x-disambiguation" => ContextType::Disambiguation,
+        "x-description" => ContextType::Description,
         other => ContextType::Custom(other.to_string()),
     }
 }
@@ -167,7 +168,7 @@ impl FormatParser for Parser {
         }
         if extension == ".xml" {
             if let Ok(s) = std::str::from_utf8(content) {
-                if s.contains("<xliff") {
+                if xliff_tag(s).is_some() && !captivate_xml::has_captivate_markers(s) {
                     return Confidence::Definite;
                 }
             }
@@ -176,15 +177,58 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        let mut reader = Reader::from_reader(content);
-        reader.config_mut().trim_text(true);
+        self.read(content, None)
+    }
+
+    fn parse_locale(&self, content: &[u8], locale: &str) -> Result<I18nResource, ParseError> {
+        self.read(content, Some(locale))
+    }
+
+    fn capabilities(&self) -> FormatCapabilities {
+        FormatCapabilities {
+            plurals: false,
+            arrays: false,
+            comments: true,
+            context: true,
+            source_string: true,
+            translatable_flag: true,
+            translation_state: true,
+            max_width: true,
+            device_variants: false,
+            select_gender: false,
+            nested_keys: false,
+            inline_markup: true,
+            alternatives: true,
+            source_references: false,
+            custom_properties: false,
+            ..Default::default()
+        }
+    }
+}
+
+/// One `<file>` of a document
+#[derive(Default)]
+struct FilePart {
+    source_locale: Option<String>,
+    locale: Option<String>,
+    datatype: Option<String>,
+    original: Option<String>,
+}
+
+impl Parser {
+    /// Read the files in one language: `locale`, or that of the first one.
+    fn read(&self, content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseError> {
+        let content = xml_lines(content);
+        let mut reader = Reader::from_reader(&*content);
+        reader.config_mut().expand_empty_elements = true;
 
         let mut metadata = ResourceMetadata {
             source_format: FormatId::Xliff1,
             ..Default::default()
         };
 
-        let mut entries = IndexMap::new();
+        let mut files: Vec<FilePart> = Vec::new();
+        let mut units: Vec<(usize, I18nEntry)> = Vec::new();
         let mut state = ParseState::Root;
         let mut buf = Vec::new();
         let mut text_buf = String::new();
@@ -192,13 +236,9 @@ impl FormatParser for Parser {
         let mut current_tu: Option<TransUnitBuilder> = None;
         let mut current_note: Option<NoteBuilder> = None;
         let mut current_context_type: Option<String> = None;
-        // Track if we're in alt-trans source or target
-        let mut in_alt_source = false;
-        let mut in_alt_target = false;
-
-        // File-level extension data
-        let mut file_datatype: Option<String> = None;
-        let mut file_original: Option<String> = None;
+        // xml:space="preserve" on the file and on the current unit
+        let mut file_preserves = false;
+        let mut preserve = false;
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -209,21 +249,24 @@ impl FormatParser for Parser {
                     let local_name = tag_name.split(':').next_back().unwrap_or(&tag_name);
 
                     match local_name {
-                        "xliff" => {
-                            // Root element — nothing to extract beyond version
-                        }
+                        "xliff" => keep_prefixes(e, &mut metadata),
                         "file" => {
                             state = ParseState::File;
-                            metadata.source_locale = get_attr(e, b"source-language");
-                            metadata.locale = get_attr(e, b"target-language");
-                            file_datatype = get_attr(e, b"datatype");
-                            file_original = get_attr(e, b"original");
+                            keep_prefixes(e, &mut metadata);
+                            files.push(FilePart {
+                                source_locale: get_attr(e, b"source-language"),
+                                locale: get_attr(e, b"target-language"),
+                                datatype: get_attr(e, b"datatype"),
+                                original: get_attr(e, b"original"),
+                            });
+                            file_preserves = preserves_space(e).unwrap_or(false);
                         }
                         "body" => {
                             state = ParseState::Body;
                         }
                         "trans-unit" => {
                             state = ParseState::TransUnit;
+                            preserve = preserves_space(e).unwrap_or(file_preserves);
                             let id = get_attr(e, b"id").unwrap_or_default();
                             let approved = get_attr(e, b"approved").map(|v| v == "yes");
                             let translatable = get_attr(e, b"translate").map(|v| v == "yes");
@@ -244,31 +287,34 @@ impl FormatParser for Parser {
                                 ..Default::default()
                             });
                         }
-                        "source" => {
-                            match state {
-                                ParseState::AltTrans => {
-                                    in_alt_source = true;
-                                }
-                                _ => {
-                                    state = ParseState::Source;
-                                }
+                        "seg-source" => {
+                            let xml = reader.read_text(e.name());
+                            let xml = xml.map_err(|e| ParseError::Xml(e.to_string()))?;
+                            if let Some(ref mut tu) = current_tu {
+                                tu.seg_source = Some(xml.into_owned());
                             }
-                            text_buf.clear();
                         }
-                        "target" => {
-                            match state {
-                                ParseState::AltTrans => {
-                                    in_alt_target = true;
-                                }
-                                _ => {
-                                    state = ParseState::Target;
-                                    if let Some(ref mut tu) = current_tu {
-                                        tu.target_state = get_attr(e, b"state");
-                                        tu.target_state_qualifier = get_attr(e, b"state-qualifier");
+                        "source" | "target" => {
+                            let is_source = local_name == "source";
+                            if let (false, ParseState::TransUnit, Some(tu)) =
+                                (is_source, &state, current_tu.as_mut())
+                            {
+                                tu.target_state = get_attr(e, b"state");
+                                tu.target_state_qualifier = get_attr(e, b"state-qualifier");
+                            }
+                            let text = read_text_element(&mut reader, e, preserve, &xliff1_tag)?;
+                            if let Some(ref mut tu) = current_tu {
+                                match (&state, tu.alternatives.last_mut()) {
+                                    (ParseState::AltTrans, Some(alt)) if is_source => {
+                                        alt.source = Some(text.plain());
                                     }
+                                    (ParseState::AltTrans, Some(alt)) => {
+                                        alt.target = Some(text.plain());
+                                    }
+                                    _ if is_source => tu.source = text,
+                                    _ => tu.target = Some(text),
                                 }
                             }
-                            text_buf.clear();
                         }
                         "note" => {
                             let prev_state = state.clone();
@@ -312,49 +358,17 @@ impl FormatParser for Parser {
                     }
                 }
                 Ok(Event::Text(ref e)) => {
-                    let t = e.unescape().unwrap_or_default().to_string();
-                    text_buf.push_str(&t);
+                    text_buf.push_str(&event_text(e)?);
                 }
+                Ok(Event::CData(ref e)) => text_buf.push_str(&String::from_utf8_lossy(e)),
                 Ok(Event::End(ref e)) => {
                     let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                     let local_name = tag_name.split(':').next_back().unwrap_or(&tag_name);
 
                     match local_name {
-                        "source" => {
-                            if in_alt_source {
-                                if let Some(ref mut tu) = current_tu {
-                                    if let Some(alt) = tu.alternatives.last_mut() {
-                                        alt.source = Some(text_buf.clone());
-                                    }
-                                }
-                                in_alt_source = false;
-                            } else {
-                                if let Some(ref mut tu) = current_tu {
-                                    tu.source = text_buf.clone();
-                                }
-                                state = ParseState::TransUnit;
-                            }
-                            text_buf.clear();
-                        }
-                        "target" => {
-                            if in_alt_target {
-                                if let Some(ref mut tu) = current_tu {
-                                    if let Some(alt) = tu.alternatives.last_mut() {
-                                        alt.target = Some(text_buf.clone());
-                                    }
-                                }
-                                in_alt_target = false;
-                            } else {
-                                if let Some(ref mut tu) = current_tu {
-                                    tu.target = Some(text_buf.clone());
-                                }
-                                state = ParseState::TransUnit;
-                            }
-                            text_buf.clear();
-                        }
                         "note" => {
                             if let Some(mut note) = current_note.take() {
-                                note.text = text_buf.clone();
+                                note.text = without_indentation(&text_buf, false).to_string();
                                 if let Some(ref mut tu) = current_tu {
                                     tu.notes.push(note);
                                 }
@@ -411,18 +425,24 @@ impl FormatParser for Parser {
                                 let target_state =
                                     tu.target_state.as_deref().and_then(map_xliff_state);
 
-                                let value = tu
-                                    .target
-                                    .clone()
-                                    .map(EntryValue::Simple)
-                                    .unwrap_or_else(|| EntryValue::Simple(String::new()));
+                                let markup = markup_of(&tu.source, tu.target.as_ref())?;
+                                let value = tu.target.map(|target| target.plain());
+
+                                // The name of a gettext or Qt text, see `xml_key`
+                                let mut contexts = tu.contexts.iter();
+                                let context = contexts
+                                    .find(|c| c.context_type == ContextType::Disambiguation);
+                                let name = context
+                                    .map(|c| format!("{}\u{4}{}", c.value, tu.source.plain()));
+                                let name = name.filter(|name| xml_key(name) == tu.id);
 
                                 let entry = I18nEntry {
-                                    key: tu.id.clone(),
-                                    value,
+                                    key: name.unwrap_or(tu.id),
+                                    value: EntryValue::Simple(value.unwrap_or_default()),
+                                    markup,
                                     comments,
                                     contexts: tu.contexts,
-                                    source: Some(tu.source),
+                                    source: Some(tu.source.plain()),
                                     translatable: tu.translatable,
                                     state: target_state,
                                     state_qualifier: tu.target_state_qualifier,
@@ -432,10 +452,15 @@ impl FormatParser for Parser {
                                     alternatives,
                                     resource_type: tu.restype,
                                     resource_name: tu.resname,
+                                    format_ext: tu.seg_source.map(|xml| {
+                                        FormatExtension::Xliff1(Xliff1Ext {
+                                            seg_source: Some(xml),
+                                            ..Default::default()
+                                        })
+                                    }),
                                     ..Default::default()
                                 };
-
-                                entries.insert(tu.id, entry);
+                                units.push((files.len().saturating_sub(1), entry));
                             }
                             state = ParseState::Body;
                         }
@@ -456,34 +481,51 @@ impl FormatParser for Parser {
             buf.clear();
         }
 
-        // Set file-level extension
+        let mut locales: Vec<String> = Vec::new();
+        for locale in files.iter().filter_map(|file| file.locale.as_ref()) {
+            if !locales.iter().any(|l| same_locale(l, locale)) {
+                locales.push(locale.clone());
+            }
+        }
+        metadata.locale = match locale {
+            Some(wanted) if locales.len() > 1 => {
+                let found = locales.iter().find(|l| same_locale(l, wanted));
+                Some(
+                    found
+                        .ok_or_else(|| missing_locale(wanted, &locales))?
+                        .clone(),
+                )
+            }
+            Some(wanted) => Some(wanted.to_string()),
+            None => locales.first().cloned(),
+        };
+        let is_read = |locale: &String| {
+            let read = metadata.locale.as_ref();
+            locales.len() < 2 || read.is_some_and(|read| same_locale(read, locale))
+        };
+        let is_wanted = |file: &FilePart| file.locale.as_ref().is_none_or(is_read);
+
+        let has_parts = files.iter().filter(|file| is_wanted(file)).count() > 1;
+        let mut entries = IndexMap::new();
+        for (file, mut entry) in units {
+            let file = files.get(file);
+            if file.is_none_or(is_wanted) {
+                let original = file.and_then(|file| file.original.as_deref());
+                entry.part = original.filter(|_| has_parts).map(str::to_string);
+                insert_unique(&mut entries, original, entry);
+            }
+        }
+        let other_locales = locales.iter().filter(|l| !is_read(l)).cloned().collect();
+        let first = files.into_iter().find(is_wanted).unwrap_or_default();
+        metadata.other_locales = other_locales;
+        metadata.source_locale = first.source_locale;
         metadata.format_ext = Some(FormatExtension::Xliff1(Xliff1Ext {
-            datatype: file_datatype,
-            original: file_original,
-            inline_elements: Vec::new(),
+            datatype: first.datatype,
+            original: first.original,
+            ..Default::default()
         }));
 
         Ok(I18nResource { metadata, entries })
-    }
-
-    fn capabilities(&self) -> FormatCapabilities {
-        FormatCapabilities {
-            plurals: false,
-            arrays: false,
-            comments: true,
-            context: true,
-            source_string: true,
-            translatable_flag: true,
-            translation_state: true,
-            max_width: true,
-            device_variants: false,
-            select_gender: false,
-            nested_keys: false,
-            inline_markup: true,
-            alternatives: true,
-            source_references: true,
-            custom_properties: true,
-        }
     }
 }
 
@@ -505,54 +547,55 @@ impl FormatWriter for Writer {
         let mut xliff_start = BytesStart::new("xliff");
         xliff_start.push_attribute(("version", "1.2"));
         xliff_start.push_attribute(("xmlns", "urn:oasis:names:tc:xliff:document:1.2"));
+        let keeps_tags = self.keeps_tags_of(resource.metadata.source_format);
+        if keeps_tags {
+            push_prefixes(&mut xliff_start, &resource.metadata);
+        }
         writer
             .write_event(Event::Start(xliff_start))
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
-        // <file>
-        let mut file_start = BytesStart::new("file");
-        if let Some(ref sl) = resource.metadata.source_locale {
-            file_start.push_attribute(("source-language", sl.as_str()));
-        }
-        if let Some(ref tl) = resource.metadata.locale {
-            file_start.push_attribute(("target-language", tl.as_str()));
-        }
-
-        // Extract datatype and original from extension
-        let (datatype, original) = match &resource.metadata.format_ext {
-            Some(FormatExtension::Xliff1(ext)) => {
-                (ext.datatype.as_deref(), ext.original.as_deref())
+        let has_sources = has_sources(resource);
+        for (part, units) in document_files(resource) {
+            // <file>
+            let mut file_start = BytesStart::new("file");
+            file_start.push_attribute(("source-language", source_language(resource)));
+            if let Some(ref tl) = resource.metadata.locale {
+                file_start.push_attribute(("target-language", tl.as_str()));
             }
-            _ => (None, None),
-        };
 
-        file_start.push_attribute(("datatype", datatype.unwrap_or("plaintext")));
-        if let Some(orig) = original {
-            file_start.push_attribute(("original", orig));
+            let datatype = match &resource.metadata.format_ext {
+                Some(FormatExtension::Xliff1(ext)) => ext.datatype.as_deref(),
+                _ => None,
+            };
+            file_start.push_attribute(("datatype", datatype.unwrap_or("plaintext")));
+            let original = part.or(original_file(&resource.metadata));
+            let original = original.unwrap_or("messages");
+            push_text_attr(&mut file_start, "original", original);
+
+            writer
+                .write_event(Event::Start(file_start))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+
+            // <body>
+            writer
+                .write_event(Event::Start(BytesStart::new("body")))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+
+            for (id, entry) in units {
+                self.write_trans_unit(&mut writer, id, entry, keeps_tags, has_sources)?;
+            }
+
+            // </body>
+            writer
+                .write_event(Event::End(BytesEnd::new("body")))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+
+            // </file>
+            writer
+                .write_event(Event::End(BytesEnd::new("file")))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
         }
-
-        writer
-            .write_event(Event::Start(file_start))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
-
-        // <body>
-        writer
-            .write_event(Event::Start(BytesStart::new("body")))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
-
-        for (_key, entry) in &resource.entries {
-            self.write_trans_unit(&mut writer, entry)?;
-        }
-
-        // </body>
-        writer
-            .write_event(Event::End(BytesEnd::new("body")))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
-
-        // </file>
-        writer
-            .write_event(Event::End(BytesEnd::new("file")))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         // </xliff>
         writer
@@ -561,11 +604,15 @@ impl FormatWriter for Writer {
 
         // Flush and get the bytes
         drop(writer);
-        Ok(buf)
+        finish_xml(buf)
     }
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
+    }
+
+    fn keeps_tags_of(&self, source: FormatId) -> bool {
+        is_xliff1(source)
     }
 }
 
@@ -573,13 +620,21 @@ impl Writer {
     fn write_trans_unit(
         &self,
         writer: &mut XmlWriter<Cursor<&mut Vec<u8>>>,
+        id: &str,
         entry: &I18nEntry,
+        keeps_tags: bool,
+        has_sources: bool,
     ) -> Result<(), WriteError> {
+        let target_text = entry.value.plain_text();
+        // A unit without <source> is invalid.
+        let source = source_or_own(entry, &target_text, has_sources);
+        let texts = TextPair::new(entry, source, &target_text, keeps_tags);
+
         let mut tu_start = BytesStart::new("trans-unit");
-        tu_start.push_attribute(("id", entry.key.as_str()));
+        push_text_attr(&mut tu_start, "id", id);
 
         if let Some(ref rn) = entry.resource_name {
-            tu_start.push_attribute(("resname", rn.as_str()));
+            push_text_attr(&mut tu_start, "resname", rn);
         }
         if let Some(ref rt) = entry.resource_type {
             tu_start.push_attribute(("restype", rt.as_str()));
@@ -597,50 +652,33 @@ impl Writer {
         if let Some(approved) = entry.approved {
             tu_start.push_attribute(("approved", if approved { "yes" } else { "no" }));
         }
+        if texts.needs_space_preserved() {
+            tu_start.push_attribute(("xml:space", "preserve"));
+        }
 
         writer
             .write_event(Event::Start(tu_start))
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         // <source>
-        if let Some(ref source) = entry.source {
-            writer
-                .write_event(Event::Start(BytesStart::new("source")))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::Text(BytesText::new(source)))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("source")))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+        write_text_element(writer, BytesStart::new("source"), texts.source)?;
+        if let (true, Some(FormatExtension::Xliff1(ext))) = (keeps_tags, &entry.format_ext) {
+            if let Some(xml) = &ext.seg_source {
+                write_xml_element(writer, BytesStart::new("seg-source"), xml)?;
+            }
         }
 
         // <target>
-        let target_text = match &entry.value {
-            EntryValue::Simple(s) => Some(s.clone()),
-            _ => None,
-        };
-
-        if let Some(ref text) = target_text {
-            // Only write target if there's actual content or a state
-            if !text.is_empty() || entry.state.is_some() {
-                let mut target_start = BytesStart::new("target");
-                if let Some(ref state) = entry.state {
-                    target_start.push_attribute(("state", state_to_xliff(state)));
-                }
-                if let Some(ref sq) = entry.state_qualifier {
-                    target_start.push_attribute(("state-qualifier", sq.as_str()));
-                }
-                writer
-                    .write_event(Event::Start(target_start))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(text)))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("target")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
+        // Only write target if there's actual content or a state
+        if !texts.target.text.is_empty() || entry.state.is_some() {
+            let mut target_start = BytesStart::new("target");
+            if let Some(ref state) = entry.state {
+                target_start.push_attribute(("state", state_to_xliff(state)));
             }
+            if let Some(ref sq) = entry.state_qualifier {
+                target_start.push_attribute(("state-qualifier", sq.as_str()));
+            }
+            write_text_element(writer, target_start, texts.target)?;
         }
 
         // <note> elements
@@ -656,15 +694,7 @@ impl Writer {
             if let Some(ref annotates) = comment.annotates {
                 note_start.push_attribute(("annotates", annotates_to_str(annotates)));
             }
-            writer
-                .write_event(Event::Start(note_start))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::Text(BytesText::new(&comment.text)))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("note")))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+            write_plain_element(writer, note_start, &comment.text)?;
         }
 
         // <context-group> elements
@@ -726,26 +756,10 @@ impl Writer {
                 .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
             if let Some(ref source) = alt.source {
-                writer
-                    .write_event(Event::Start(BytesStart::new("source")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(source)))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("source")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
+                write_plain_element(writer, BytesStart::new("source"), source)?;
             }
 
-            writer
-                .write_event(Event::Start(BytesStart::new("target")))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::Text(BytesText::new(&alt.value)))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("target")))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+            write_plain_element(writer, BytesStart::new("target"), &alt.value)?;
 
             writer
                 .write_event(Event::End(BytesEnd::new("alt-trans")))

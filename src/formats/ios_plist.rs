@@ -12,11 +12,7 @@ pub struct Writer;
 /// Only extracts String values and Array-of-String values; skips integers, bools, etc.
 fn walk_dict(dict: &plist::Dictionary, prefix: &str, entries: &mut IndexMap<String, I18nEntry>) {
     for (key, value) in dict.iter() {
-        let full_key = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let full_key = join_key(prefix, key);
 
         match value {
             plist::Value::String(s) => {
@@ -33,26 +29,32 @@ fn walk_dict(dict: &plist::Dictionary, prefix: &str, entries: &mut IndexMap<Stri
                 walk_dict(nested, &full_key, entries);
             }
             plist::Value::Array(arr) => {
-                // Only include if all elements are strings
-                let strings: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| {
-                        if let plist::Value::String(s) = v {
-                            Some(s.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if strings.len() == arr.len() && !arr.is_empty() {
-                    entries.insert(
-                        full_key.clone(),
-                        I18nEntry {
-                            key: full_key,
-                            value: EntryValue::Array(strings),
-                            ..Default::default()
-                        },
-                    );
+                let text = |item: &plist::Value| match item {
+                    plist::Value::String(text) => Some(text.clone()),
+                    plist::Value::Integer(number) => Some(number.to_string()),
+                    plist::Value::Real(number) => Some(number.to_string()),
+                    plist::Value::Boolean(value) => Some(value.to_string()),
+                    _ => None,
+                };
+                let texts: Option<Vec<String>> = arr.iter().map(text).collect();
+                let has_text = arr.iter().any(|item| item.as_string().is_some());
+                match texts {
+                    Some(texts) if has_text => {
+                        entries.insert(
+                            full_key.clone(),
+                            I18nEntry {
+                                key: full_key,
+                                value: EntryValue::Array(texts),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        let items = arr.iter().enumerate();
+                        let group = items.map(|(i, item)| (position_name(i), item.clone()));
+                        walk_dict(&group.collect(), &full_key, entries);
+                    }
                 }
             }
             // Skip non-string, non-dict, non-array values (integers, bools, etc.)
@@ -65,17 +67,17 @@ fn walk_dict(dict: &plist::Dictionary, prefix: &str, entries: &mut IndexMap<Stri
 // Writer helpers
 // ---------------------------------------------------------------------------
 
-/// Reconstruct a nested plist Dictionary from dot-separated IR entries.
-fn unflatten_to_plist(entries: &IndexMap<String, I18nEntry>) -> plist::Dictionary {
+/// Reconstruct a nested plist Dictionary from the entries.
+fn unflatten_to_plist(resource: &I18nResource) -> plist::Value {
     let mut root = plist::Dictionary::new();
 
-    for entry in entries.values() {
-        let parts: Vec<&str> = entry.key.split('.').collect();
+    for (key, entry) in to_nested(resource) {
+        let parts = split_key(&xml_key(&key));
         let plist_value = entry_value_to_plist(&entry.value);
         insert_nested_plist(&mut root, &parts, plist_value);
     }
 
-    root
+    restore_lists(plist::Value::Dictionary(root))
 }
 
 fn entry_value_to_plist(value: &EntryValue) -> plist::Value {
@@ -98,7 +100,7 @@ fn entry_value_to_plist(value: &EntryValue) -> plist::Value {
     }
 }
 
-fn insert_nested_plist(dict: &mut plist::Dictionary, parts: &[&str], value: plist::Value) {
+fn insert_nested_plist(dict: &mut plist::Dictionary, parts: &[String], value: plist::Value) {
     if parts.is_empty() {
         return;
     }
@@ -148,7 +150,7 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        let value: plist::Value = plist::from_bytes(content)
+        let value: plist::Value = plist::from_bytes(&xml_lines(content))
             .map_err(|e| ParseError::InvalidFormat(format!("Plist parse error: {e}")))?;
 
         let dict = match value {
@@ -171,13 +173,14 @@ impl FormatParser for Parser {
                 })),
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
     fn capabilities(&self) -> FormatCapabilities {
         FormatCapabilities {
             nested_keys: true,
+            nests_keys: true,
             arrays: true,
             ..Default::default()
         }
@@ -186,14 +189,13 @@ impl FormatParser for Parser {
 
 impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
-        let dict = unflatten_to_plist(&resource.entries);
-        let plist_value = plist::Value::Dictionary(dict);
+        let plist_value = unflatten_to_plist(resource);
 
         let mut buf = Vec::new();
         plist::to_writer_xml(&mut buf, &plist_value)
             .map_err(|e| WriteError::Serialization(format!("Plist write error: {e}")))?;
 
-        Ok(buf)
+        finish_xml(buf)
     }
 
     fn capabilities(&self) -> FormatCapabilities {

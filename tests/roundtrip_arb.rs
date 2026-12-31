@@ -646,7 +646,7 @@ fn capabilities_reflect_arb() {
     assert!(caps.comments);
     assert!(caps.context);
     assert!(caps.select_gender);
-    assert!(caps.custom_properties);
+    assert!(!caps.custom_properties);
     assert!(!caps.arrays);
     assert!(!caps.nested_keys);
     assert!(!caps.translation_state);

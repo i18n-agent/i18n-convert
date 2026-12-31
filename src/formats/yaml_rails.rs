@@ -90,16 +90,11 @@ fn flatten_yaml(
     entries: &mut IndexMap<String, I18nEntry>,
 ) {
     for (key, value) in mapping {
-        let key_str = match key.as_str() {
-            Some(s) => s,
-            None => continue,
+        let Some(key_str) = yaml_key(key) else {
+            continue;
         };
 
-        let full_key = if prefix.is_empty() {
-            key_str.to_string()
-        } else {
-            format!("{prefix}.{key_str}")
-        };
+        let full_key = join_key(prefix, &key_str);
 
         match value {
             serde_yaml::Value::Mapping(child_map) => {
@@ -143,6 +138,12 @@ fn flatten_yaml(
                     flatten_yaml(child_map, &full_key, entries);
                 }
             }
+            // A list of more than texts: each item gets a key of its own.
+            serde_yaml::Value::Sequence(seq) if !seq.iter().all(is_leaf_value) => {
+                let items = seq.iter().enumerate();
+                let group = items.map(|(i, item)| (position_name(i).into(), item.clone()));
+                flatten_yaml(&group.collect(), &full_key, entries);
+            }
             serde_yaml::Value::Sequence(seq) => {
                 // Convert YAML arrays to EntryValue::Array
                 let items: Vec<String> = seq.iter().map(value_to_string).collect();
@@ -173,26 +174,24 @@ fn flatten_yaml(
     }
 }
 
-/// Reconstruct nested YAML structure from flat dot-separated IR entries.
-/// Returns a serde_yaml::Mapping.
-fn unflatten_to_yaml(entries: &IndexMap<String, I18nEntry>) -> serde_yaml::Mapping {
+/// Reconstruct nested YAML structure from the entries.
+fn unflatten_to_yaml(resource: &I18nResource) -> serde_yaml::Value {
     let mut root = serde_yaml::Mapping::new();
 
-    for entry in entries.values() {
-        let parts: Vec<&str> = entry.key.split('.').collect();
-        insert_nested(&mut root, &parts, &entry.value);
+    for (key, entry) in to_nested(resource) {
+        insert_nested(&mut root, &split_key(&key), &entry.value);
     }
 
-    root
+    restore_lists(serde_yaml::Value::Mapping(root))
 }
 
 /// Insert a value into a nested YAML mapping at the given key path.
-fn insert_nested(mapping: &mut serde_yaml::Mapping, parts: &[&str], value: &EntryValue) {
+fn insert_nested(mapping: &mut serde_yaml::Mapping, parts: &[String], value: &EntryValue) {
     if parts.is_empty() {
         return;
     }
 
-    let key = serde_yaml::Value::String(parts[0].to_string());
+    let key = yaml_string(&parts[0]);
 
     if parts.len() == 1 {
         // Leaf — insert the value
@@ -213,77 +212,60 @@ fn insert_nested(mapping: &mut serde_yaml::Mapping, parts: &[&str], value: &Entr
 /// Convert an IR EntryValue to a serde_yaml::Value
 fn entry_value_to_yaml(value: &EntryValue) -> serde_yaml::Value {
     match value {
-        EntryValue::Simple(s) => serde_yaml::Value::String(s.clone()),
+        EntryValue::Simple(s) => yaml_string(s),
         EntryValue::Plural(plural_set) => {
             let mut m = serde_yaml::Mapping::new();
             if let Some(ref zero) = plural_set.zero {
-                m.insert(
-                    serde_yaml::Value::String("zero".to_string()),
-                    serde_yaml::Value::String(zero.clone()),
-                );
+                m.insert(yaml_string("zero"), yaml_string(zero));
             }
             if let Some(ref one) = plural_set.one {
-                m.insert(
-                    serde_yaml::Value::String("one".to_string()),
-                    serde_yaml::Value::String(one.clone()),
-                );
+                m.insert(yaml_string("one"), yaml_string(one));
             }
             if let Some(ref two) = plural_set.two {
-                m.insert(
-                    serde_yaml::Value::String("two".to_string()),
-                    serde_yaml::Value::String(two.clone()),
-                );
+                m.insert(yaml_string("two"), yaml_string(two));
             }
             if let Some(ref few) = plural_set.few {
-                m.insert(
-                    serde_yaml::Value::String("few".to_string()),
-                    serde_yaml::Value::String(few.clone()),
-                );
+                m.insert(yaml_string("few"), yaml_string(few));
             }
             if let Some(ref many) = plural_set.many {
-                m.insert(
-                    serde_yaml::Value::String("many".to_string()),
-                    serde_yaml::Value::String(many.clone()),
-                );
+                m.insert(yaml_string("many"), yaml_string(many));
             }
-            m.insert(
-                serde_yaml::Value::String("other".to_string()),
-                serde_yaml::Value::String(plural_set.other.clone()),
-            );
+            m.insert(yaml_string("other"), yaml_string(&plural_set.other));
             serde_yaml::Value::Mapping(m)
         }
         EntryValue::Array(items) => {
-            let seq: Vec<serde_yaml::Value> = items
-                .iter()
-                .map(|s| serde_yaml::Value::String(s.clone()))
-                .collect();
+            let seq: Vec<serde_yaml::Value> = items.iter().map(|s| yaml_string(s)).collect();
             serde_yaml::Value::Sequence(seq)
         }
-        EntryValue::Select(_) | EntryValue::MultiVariablePlural(_) => {
-            // These types don't have a natural YAML Rails representation;
-            // fall back to a placeholder string
-            serde_yaml::Value::String("[unsupported]".to_string())
-        }
+        EntryValue::Select(ss) => yaml_string(
+            ss.cases
+                .get("other")
+                .map(String::as_str)
+                .unwrap_or_default(),
+        ),
+        EntryValue::MultiVariablePlural(mvp) => yaml_string(&mvp.pattern),
     }
+}
+
+/// Whether all texts are in one group with the name of a language.
+pub(super) fn is_rails(text: &str) -> bool {
+    let is_name = |line: &&str| {
+        let is_mark = ["---", "..."].contains(&line.trim_end());
+        !line.is_empty() && !line.starts_with([' ', '\t', '#', '%']) && !is_mark
+    };
+    let mut names = text.lines().filter(is_name);
+    let Some((name, rest)) = names.next().and_then(|line| line.split_once(':')) else {
+        return false;
+    };
+    let is_group = matches!(rest.trim_start().chars().next(), None | Some('#' | '{'));
+    is_group && is_locale_code(name.trim_matches(['"', '\''])) && names.next().is_none()
 }
 
 impl FormatParser for Parser {
     fn detect(&self, extension: &str, content: &[u8]) -> Confidence {
         if extension == ".yml" || extension == ".yaml" {
             if let Ok(s) = std::str::from_utf8(content) {
-                // Rails convention: top-level key is a locale code like "en:", "ja:", "de:", etc.
-                let trimmed = s.trim_start();
-                if trimmed.starts_with("en:")
-                    || trimmed.starts_with("ja:")
-                    || trimmed.starts_with("de:")
-                    || trimmed.starts_with("fr:")
-                    || trimmed.starts_with("es:")
-                    || trimmed.starts_with("zh:")
-                    || trimmed.starts_with("ko:")
-                    || trimmed.starts_with("pt:")
-                    || trimmed.starts_with("it:")
-                    || trimmed.starts_with("ru:")
-                {
+                if is_rails(s) {
                     return Confidence::High;
                 }
             }
@@ -296,8 +278,7 @@ impl FormatParser for Parser {
         let text = std::str::from_utf8(content)
             .map_err(|e| ParseError::InvalidFormat(format!("Invalid UTF-8: {e}")))?;
 
-        let yaml_value: serde_yaml::Value =
-            serde_yaml::from_str(text).map_err(|e| ParseError::Yaml(format!("{e}")))?;
+        let yaml_value = read_yaml(text)?;
 
         let root_mapping = yaml_value
             .as_mapping()
@@ -332,7 +313,7 @@ impl FormatParser for Parser {
                 format_ext: Some(FormatExtension::YamlRails(YamlRailsExt {})),
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
@@ -353,6 +334,10 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            dots_nest: true,
+            plain_messages: true,
+            ..Default::default()
         }
     }
 }
@@ -361,19 +346,11 @@ impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
         let locale = resource.metadata.locale.as_deref().unwrap_or("en");
 
-        let inner_mapping = unflatten_to_yaml(&resource.entries);
-
         // Wrap in locale root key
         let mut root = serde_yaml::Mapping::new();
-        root.insert(
-            serde_yaml::Value::String(locale.to_string()),
-            serde_yaml::Value::Mapping(inner_mapping),
-        );
+        root.insert(yaml_string(locale), unflatten_to_yaml(resource));
 
-        let yaml_str = serde_yaml::to_string(&serde_yaml::Value::Mapping(root))
-            .map_err(|e| WriteError::Serialization(format!("{e}")))?;
-
-        Ok(yaml_str.into_bytes())
+        write_yaml(root)
     }
 
     fn capabilities(&self) -> FormatCapabilities {

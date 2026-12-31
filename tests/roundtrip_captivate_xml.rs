@@ -146,72 +146,20 @@ fn parse_formatted_entry_count() {
 }
 
 #[test]
-fn parse_formatted_inline_bold() {
+fn inline_tags_are_not_a_part_of_the_text() {
     let content = load_fixture("formatted.xml");
     let resource = captivate_xml::Parser.parse(&content).unwrap();
-
-    let e1 = &resource.entries["slide_1_item_1"];
-    let source = e1.source.as_deref().unwrap();
-    assert!(
-        source.contains("<g"),
-        "Source should contain <g> element: {source}"
-    );
-    assert!(
-        source.contains("ctype=\"bold\""),
-        "Should preserve ctype: {source}"
-    );
-    assert!(
-        source.contains("Important:"),
-        "Should contain text content: {source}"
-    );
-    assert!(
-        source.contains("Pay attention to this section"),
-        "Should contain trailing text: {source}"
-    );
-}
-
-#[test]
-fn parse_formatted_inline_italic() {
-    let content = load_fixture("formatted.xml");
-    let resource = captivate_xml::Parser.parse(&content).unwrap();
-
-    let e2 = &resource.entries["slide_1_item_2"];
-    let source = e2.source.as_deref().unwrap();
-    assert!(
-        source.contains("<g"),
-        "Source should contain <g> element: {source}"
-    );
-    assert!(
-        source.contains("ctype=\"italic\""),
-        "Should preserve italic ctype: {source}"
-    );
-    assert!(
-        source.contains("emphasized"),
-        "Should contain emphasized text: {source}"
-    );
-}
-
-#[test]
-fn parse_formatted_multiple_g_elements() {
-    let content = load_fixture("formatted.xml");
-    let resource = captivate_xml::Parser.parse(&content).unwrap();
-
-    let e3 = &resource.entries["slide_2_item_1"];
-    let source = e3.source.as_deref().unwrap();
-    // Should have two <g> elements
-    let g_count = source.matches("<g ").count();
-    assert_eq!(
-        g_count, 2,
-        "Should have 2 <g> elements, got {g_count} in: {source}"
-    );
-    assert!(
-        source.contains("Step 1:"),
-        "Should contain Step 1: {source}"
-    );
-    assert!(
-        source.contains("Settings"),
-        "Should contain Settings: {source}"
-    );
+    let texts = [
+        ("slide_1_item_1", "Important: Pay attention to this section"),
+        ("slide_1_item_2", "This is emphasized text"),
+        ("slide_2_item_1", "Step 1: Open the Settings panel"),
+    ];
+    for (key, text) in texts {
+        let entry = &resource.entries[key];
+        assert_eq!(entry.source.as_deref(), Some(text));
+        assert_eq!(entry.value, EntryValue::Simple(text.to_string()));
+        assert!(entry.markup.as_ref().unwrap().has_hidden_tags());
+    }
 }
 
 #[test]
@@ -340,14 +288,7 @@ fn parse_styled_with_inline_markup_and_css() {
 
     let exam = &resource.entries["slide_3_item_1"];
     let source = exam.source.as_deref().unwrap();
-    assert!(
-        source.contains("<g"),
-        "Should contain inline markup: {source}"
-    );
-    assert!(
-        source.contains("Final Exam"),
-        "Should contain text: {source}"
-    );
+    assert_eq!(source, "Final Exam - Read carefully");
 
     match &exam.format_ext {
         Some(FormatExtension::CaptivateXml(ext)) => {
@@ -453,6 +394,26 @@ fn writer_omits_target_when_same_as_source() {
 }
 
 #[test]
+fn a_translation_that_equals_its_source_is_kept() {
+    let file = r#"<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2"><file original="a" source-language="en" target-language="de" datatype="plaintext"><header><tool tool-id="captivate" tool-name="Adobe Captivate"/></header><body><trans-unit id="ok"><source>OK</source><target>OK</target></trans-unit></body></file></xliff>"#;
+    let resource = captivate_xml::Parser.parse(file.as_bytes()).unwrap();
+    let written = String::from_utf8(captivate_xml::Writer.write(&resource).unwrap()).unwrap();
+    assert!(written.contains("<target>OK</target>"), "{written}");
+}
+
+#[test]
+fn a_unit_without_a_target_is_not_translated() {
+    let file = r#"<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2"><file original="a" source-language="en" target-language="de" datatype="plaintext"><header><tool tool-id="captivate" tool-name="Adobe Captivate"/></header><body><trans-unit id="k"><source>Next</source></trans-unit></body></file></xliff>"#;
+    let resource = captivate_xml::Parser.parse(file.as_bytes()).unwrap();
+    assert_eq!(
+        resource.entries["k"].value,
+        EntryValue::Simple(String::new())
+    );
+    let written = String::from_utf8(captivate_xml::Writer.write(&resource).unwrap()).unwrap();
+    assert!(!written.contains("<target"), "{written}");
+}
+
+#[test]
 fn writer_includes_css_style() {
     let content = load_fixture("styled.xml");
     let resource = captivate_xml::Parser.parse(&content).unwrap();
@@ -489,14 +450,10 @@ fn writer_preserves_inline_markup() {
     let written = captivate_xml::Writer.write(&resource).unwrap();
     let xml_str = String::from_utf8(written).unwrap();
 
-    assert!(
-        xml_str.contains("<g "),
-        "Should preserve <g> elements in output"
-    );
-    assert!(
-        xml_str.contains("ctype=\"bold\""),
-        "Should preserve ctype attribute"
-    );
+    let original = String::from_utf8(content).unwrap();
+    for source in original.lines().filter(|line| line.contains("<source>")) {
+        assert!(xml_str.contains(source), "{source} is missing in {xml_str}");
+    }
 }
 
 // ===========================================================================
@@ -692,10 +649,10 @@ fn parse_with_target_element() {
     assert_eq!(e1.source, Some("Welcome".to_string()));
     assert_eq!(e1.value, EntryValue::Simple("Willkommen".to_string()));
 
-    // Entry without target: value should be the source text
+    // Entry without target: there is no German text, and the English one is none
     let e2 = &resource.entries["slide_1_item_2"];
     assert_eq!(e2.source, Some("Goodbye".to_string()));
-    assert_eq!(e2.value, EntryValue::Simple("Goodbye".to_string()));
+    assert_eq!(e2.value, EntryValue::Simple(String::new()));
 }
 
 #[test]
@@ -744,7 +701,7 @@ fn capabilities_match() {
     assert!(parser_caps.source_string);
     assert!(parser_caps.inline_markup);
     assert!(parser_caps.comments);
-    assert!(parser_caps.context);
+    assert!(!parser_caps.context);
     assert!(!parser_caps.plurals);
     assert!(!parser_caps.arrays);
 

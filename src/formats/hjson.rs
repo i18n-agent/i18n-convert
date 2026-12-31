@@ -173,7 +173,8 @@ impl HjsonParser {
                 self.advance();
                 return Ok(HjsonValue::Array(items));
             }
-            if self.peek().is_none() {
+            // A value does not start with a brace that closes something else.
+            if matches!(self.peek(), None | Some('}')) {
                 return Err(ParseError::InvalidFormat("Unterminated array".into()));
             }
 
@@ -481,22 +482,21 @@ fn flatten_hjson(value: &HjsonValue, prefix: &str, entries: &mut IndexMap<String
         }
         HjsonValue::Object(map) => {
             for (key, val) in map {
-                let full_key = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                flatten_hjson(val, &full_key, entries);
+                flatten_hjson(val, &join_key(prefix, key), entries);
             }
         }
         HjsonValue::Array(items) => {
-            let strings: Vec<String> = items
-                .iter()
-                .map(|item| match item {
-                    HjsonValue::Str(s) => s.clone(),
-                    _ => String::new(),
-                })
-                .collect();
+            let text = |item: &HjsonValue| match item {
+                HjsonValue::Str(s) => Some(s.clone()),
+                _ => None,
+            };
+            let texts: Option<Vec<String>> = items.iter().map(text).collect();
+            let Some(strings) = texts else {
+                for (i, item) in items.iter().enumerate() {
+                    flatten_hjson(item, &join_key(prefix, &position_name(i)), entries);
+                }
+                return;
+            };
             entries.insert(
                 prefix.to_string(),
                 I18nEntry {
@@ -545,7 +545,7 @@ impl FormatParser for Parser {
 
         let mut entries = IndexMap::new();
         for (key, value) in &root {
-            flatten_hjson(value, key, &mut entries);
+            flatten_hjson(value, &join_key("", key), &mut entries);
         }
 
         Ok(I18nResource {
@@ -554,7 +554,7 @@ impl FormatParser for Parser {
                 format_ext: Some(FormatExtension::Hjson(HjsonExt {})),
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
@@ -575,6 +575,8 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            ..Default::default()
         }
     }
 }
@@ -587,7 +589,7 @@ impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
         let mut root = serde_json::Map::new();
 
-        for (_, entry) in &resource.entries {
+        for (key, entry) in to_nested(resource) {
             let json_value = match &entry.value {
                 EntryValue::Simple(s) => serde_json::Value::String(s.clone()),
                 EntryValue::Plural(ps) => serde_json::Value::String(ps.other.clone()),
@@ -604,10 +606,11 @@ impl FormatWriter for Writer {
                 }
             };
 
-            insert_nested(&mut root, &entry.key, json_value)?;
+            insert_nested(&mut root, &split_key(&key), json_value)?;
         }
 
-        let json = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        let root = restore_lists(serde_json::Value::Object(root));
+        let json = serde_json::to_string_pretty(&root)
             .map_err(|e| WriteError::Serialization(format!("{e}")))?;
 
         let mut output = json.into_bytes();
@@ -622,14 +625,13 @@ impl FormatWriter for Writer {
     }
 }
 
-/// Insert a value into a nested JSON map using a dot-separated key path.
+/// Insert a value into a nested JSON map using the names of its groups and its own.
 fn insert_nested(
     root: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
+    parts: &[String],
     value: serde_json::Value,
 ) -> Result<(), WriteError> {
-    let parts: Vec<&str> = key.split('.').collect();
-    if parts.len() == 1 {
+    if let [key] = parts {
         root.insert(key.to_string(), value);
         return Ok(());
     }
@@ -642,12 +644,13 @@ fn insert_nested(
             .as_object_mut()
             .ok_or_else(|| {
                 WriteError::Serialization(format!(
-                    "Key path conflict: '{part}' is both a value and an object in key '{key}'"
+                    "Key path conflict: '{part}' is both a value and an object in key '{}'",
+                    parts.join(".")
                 ))
             })?;
     }
 
-    let leaf_key = parts[parts.len() - 1];
+    let leaf_key = &parts[parts.len() - 1];
     current.insert(leaf_key.to_string(), value);
     Ok(())
 }

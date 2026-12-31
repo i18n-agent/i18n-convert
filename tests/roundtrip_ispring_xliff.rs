@@ -164,24 +164,26 @@ fn parse_quiz_tool_version() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn parse_source_only_uses_source_as_value() {
+fn a_unit_without_a_target_is_not_translated() {
     let content = load_fixture("source_only.xliff");
     let resource = ispring_xliff::Parser.parse(&content).unwrap();
-
     assert_eq!(resource.entries.len(), 7);
     assert_eq!(resource.metadata.locale, Some("ja".to_string()));
+    // The English text is the source, and no Japanese one.
+    let title = &resource.entries["slide1_title"];
+    assert_eq!(title.source, Some("Getting Started".to_string()));
+    assert_eq!(title.value, EntryValue::Simple(String::new()));
 
-    // Without a target, value should be the source text
-    let slide1_title = &resource.entries["slide1_title"];
-    assert_eq!(slide1_title.source, Some("Getting Started".to_string()));
+    // Without a target language the file is in one language.
+    let english = String::from_utf8(content)
+        .unwrap()
+        .replace(" target-language=\"ja\"", "");
+    let resource = ispring_xliff::Parser.parse(english.as_bytes()).unwrap();
+    let title = &resource.entries["slide1_title"];
     assert_eq!(
-        slide1_title.value,
+        title.value,
         EntryValue::Simple("Getting Started".to_string())
     );
-
-    let nav_finish = &resource.entries["nav_finish"];
-    assert_eq!(nav_finish.source, Some("Finish".to_string()));
-    assert_eq!(nav_finish.value, EntryValue::Simple("Finish".to_string()));
 }
 
 #[test]
@@ -261,17 +263,12 @@ fn writer_includes_notes() {
 
 #[test]
 fn writer_source_only_omits_target() {
-    // When source == value (source-only mode), the writer should still write the
-    // target because the value is the translated content.
-    // But if there's no state and target equals source, we still write the target.
     let content = load_fixture("source_only.xliff");
     let resource = ispring_xliff::Parser.parse(&content).unwrap();
     let written = ispring_xliff::Writer.write(&resource).unwrap();
     let xml_str = String::from_utf8(written).unwrap();
-
-    // Source-only entries: value == source, so target is written with source text
     assert!(xml_str.contains("<source>Getting Started</source>"));
-    assert!(xml_str.contains("<target>Getting Started</target>"));
+    assert!(!xml_str.contains("<target"), "{xml_str}");
 }
 
 // ---------------------------------------------------------------------------
@@ -511,7 +508,7 @@ fn capabilities_match_spec() {
     assert!(caps.source_string);
     assert!(caps.translation_state);
     assert!(caps.comments);
-    assert!(caps.context);
+    assert!(!caps.context);
     assert!(!caps.plurals);
     assert!(!caps.arrays);
     assert!(!caps.nested_keys);

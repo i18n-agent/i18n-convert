@@ -1,5 +1,8 @@
+use super::plural_rules::{lost_forms, plural_sets, NumberedForms, MAX_FORMS};
 use super::*;
 use indexmap::IndexMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 pub struct Parser;
 pub struct Writer;
@@ -24,28 +27,44 @@ struct PoBlock {
     obsolete: bool,
 }
 
-/// Unescape PO string escapes: \n, \t, \\, \"
+/// Decode the C escapes of a PO string. Octal and hex escapes are bytes of the
+/// UTF-8 text, so `\303\251` is one character.
 fn po_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
+    fn digits(text: &str, max: usize, radix: u32) -> usize {
+        text.chars()
+            .take(max)
+            .take_while(|c| c.is_digit(radix))
+            .count()
     }
-    out
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(backslash) = rest.find('\\') {
+        out.extend_from_slice(&rest.as_bytes()[..backslash]);
+        rest = &rest[backslash + 1..];
+        let (byte, length) = match rest.chars().next() {
+            Some('n') => (b'\n', 1),
+            Some('t') => (b'\t', 1),
+            Some('r') => (b'\r', 1),
+            Some('\\') => (b'\\', 1),
+            Some('"') => (b'"', 1),
+            Some('0'..='7') => {
+                let length = digits(rest, 3, 8);
+                let code = u32::from_str_radix(&rest[..length], 8).expect("octal digits");
+                (code as u8, length)
+            }
+            Some('x') if digits(&rest[1..], 2, 16) > 0 => {
+                let length = 1 + digits(&rest[1..], 2, 16);
+                let code = u8::from_str_radix(&rest[1..length], 16).expect("hex digits");
+                (code, length)
+            }
+            // Not an escape: keep the backslash.
+            _ => (b'\\', 0),
+        };
+        out.push(byte);
+        rest = &rest[length..];
+    }
+    out.extend_from_slice(rest.as_bytes());
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Escape a string for PO output.
@@ -57,6 +76,7 @@ fn po_escape(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
             _ => out.push(c),
         }
     }
@@ -89,7 +109,7 @@ fn extract_keyword_value(line: &str, keyword: &str) -> Option<String> {
 }
 
 /// Parse all PO blocks from the content.
-fn parse_blocks(content: &str) -> Vec<PoBlock> {
+fn parse_blocks(content: &str) -> Result<Vec<PoBlock>, ParseError> {
     let mut blocks: Vec<PoBlock> = Vec::new();
     let mut current = PoBlock::default();
     let mut in_block = false;
@@ -98,40 +118,31 @@ fn parse_blocks(content: &str) -> Vec<PoBlock> {
 
     for line in content.lines() {
         let trimmed = line.trim();
-
-        // Skip completely empty lines - they delimit blocks
         if trimmed.is_empty() {
-            if in_block {
-                blocks.push(current);
-                current = PoBlock::default();
-                in_block = false;
-                current_field = None;
-            }
             continue;
         }
 
-        // Handle obsolete entries (#~ ...)
-        if let Some(stripped) = trimmed.strip_prefix("#~") {
-            in_block = true;
-            current.obsolete = true;
-            let rest = stripped.trim();
-            // Parse the actual keyword from the obsolete line
-            if let Some(val) = extract_keyword_value(rest, "msgid") {
-                current.msgid = val;
-                current_field = Some(CurrentField::Msgid);
-            } else if let Some(val) = extract_keyword_value(rest, "msgstr") {
-                current.msgstr = Some(val);
-                current_field = Some(CurrentField::Msgstr);
-            } else if let Some(val) = extract_quoted(rest) {
-                // Multiline continuation of obsolete
-                append_to_field(&mut current, &current_field, &val);
-            }
-            continue;
+        // Obsolete entries (#~ ...) are entries behind a marker, with `#~|` for `#|`.
+        let (line, is_obsolete) = match trimmed.strip_prefix("#~") {
+            Some(rest) if rest.starts_with('|') => (Cow::Owned(format!("#{rest}")), true),
+            Some(rest) => (Cow::Borrowed(rest.trim()), true),
+            None => (Cow::Borrowed(trimmed), false),
+        };
+        let trimmed = &*line;
+
+        // An entry ends where the next one starts. Blank lines mean nothing.
+        let is_start = trimmed.starts_with('#')
+            || trimmed.starts_with("msgctxt")
+            || trimmed.starts_with("msgid") && !trimmed.starts_with("msgid_plural");
+        if is_start && (current.msgstr.is_some() || !current.msgstr_plural.is_empty()) {
+            blocks.push(std::mem::take(&mut current));
+            current_field = None;
         }
+        in_block = true;
+        current.obsolete |= is_obsolete;
 
         // Comment lines
-        if trimmed.starts_with('#') && !trimmed.starts_with("#~") {
-            in_block = true;
+        if trimmed.starts_with('#') {
             current_field = None;
 
             if let Some(stripped) = trimmed.strip_prefix("#.") {
@@ -178,19 +189,21 @@ fn parse_blocks(content: &str) -> Vec<PoBlock> {
 
         // Keyword lines
         if let Some(val) = extract_keyword_value(trimmed, "msgctxt") {
-            in_block = true;
             current.msgctxt = Some(val);
             current_field = Some(CurrentField::Msgctxt);
         } else if let Some(val) = extract_keyword_value(trimmed, "msgid_plural") {
-            in_block = true;
             current.msgid_plural = Some(val);
             current_field = Some(CurrentField::MsgidPlural);
         } else if trimmed.starts_with("msgstr[") {
-            in_block = true;
             // Parse msgstr[N] "value"
             if let Some(bracket_end) = trimmed.find(']') {
                 let idx_str = &trimmed[7..bracket_end];
                 if let Ok(idx) = idx_str.parse::<u32>() {
+                    if idx as usize >= MAX_FORMS {
+                        return Err(ParseError::InvalidFormat(format!(
+                            "no language has a plural form {idx}"
+                        )));
+                    }
                     let rest = trimmed[bracket_end + 1..].trim();
                     if let Some(val) = extract_quoted(rest) {
                         current.msgstr_plural.insert(idx, val);
@@ -199,11 +212,9 @@ fn parse_blocks(content: &str) -> Vec<PoBlock> {
                 }
             }
         } else if let Some(val) = extract_keyword_value(trimmed, "msgstr") {
-            in_block = true;
             current.msgstr = Some(val);
             current_field = Some(CurrentField::Msgstr);
         } else if let Some(val) = extract_keyword_value(trimmed, "msgid") {
-            in_block = true;
             current.msgid = val;
             current_field = Some(CurrentField::Msgid);
         } else if let Some(val) = extract_quoted(trimmed) {
@@ -217,7 +228,7 @@ fn parse_blocks(content: &str) -> Vec<PoBlock> {
         blocks.push(current);
     }
 
-    blocks
+    Ok(blocks)
 }
 
 #[derive(Debug, Clone)]
@@ -257,59 +268,6 @@ fn append_to_field(block: &mut PoBlock, field: &Option<CurrentField>, value: &st
         }
         None => {}
     }
-}
-
-/// Map plural index to CLDR plural category based on nplurals.
-/// This is a simplified mapping for common languages.
-fn plural_index_to_category(index: u32, nplurals: u32) -> &'static str {
-    match nplurals {
-        1 => "other",
-        2 => match index {
-            0 => "one",
-            _ => "other",
-        },
-        3 => match index {
-            0 => "one",
-            1 => "few",
-            _ => "other",
-        },
-        4 => match index {
-            0 => "one",
-            1 => "few",
-            2 => "many",
-            _ => "other",
-        },
-        5 => match index {
-            0 => "one",
-            1 => "two",
-            2 => "few",
-            3 => "many",
-            _ => "other",
-        },
-        6 => match index {
-            0 => "zero",
-            1 => "one",
-            2 => "two",
-            3 => "few",
-            4 => "many",
-            _ => "other",
-        },
-        _ => "other",
-    }
-}
-
-/// Parse nplurals from the Plural-Forms header.
-fn parse_nplurals(plural_forms: &str) -> u32 {
-    // Plural-Forms: nplurals=2; plural=(n != 1);
-    for part in plural_forms.split(';') {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("nplurals=") {
-            if let Ok(n) = rest.trim().parse::<u32>() {
-                return n;
-            }
-        }
-    }
-    2 // default
 }
 
 /// Build the entry key from msgctxt and msgid.
@@ -366,164 +324,12 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        let text = std::str::from_utf8(content)
-            .map_err(|e| ParseError::InvalidFormat(format!("Invalid UTF-8: {e}")))?;
+        parse_po(content, None)
+    }
 
-        let blocks = parse_blocks(text);
-        let mut metadata = ResourceMetadata {
-            source_format: FormatId::Po,
-            ..Default::default()
-        };
-        let mut entries = IndexMap::new();
-        let mut plural_forms_header: Option<String> = None;
-        let mut nplurals: u32 = 2;
-
-        for block in blocks {
-            // Header block: msgid is empty string
-            if block.msgid.is_empty() && block.msgctxt.is_none() && !block.obsolete {
-                if let Some(ref msgstr) = block.msgstr {
-                    // Parse header lines
-                    for header_line in msgstr.split('\n') {
-                        let header_line = header_line.trim();
-                        if header_line.is_empty() {
-                            continue;
-                        }
-                        if let Some(colon_pos) = header_line.find(':') {
-                            let key = header_line[..colon_pos].trim().to_string();
-                            let val = header_line[colon_pos + 1..].trim().to_string();
-
-                            if key == "Language" {
-                                metadata.locale = Some(val.clone());
-                            }
-                            if key == "Plural-Forms" {
-                                plural_forms_header = Some(val.clone());
-                                nplurals = parse_nplurals(&val);
-                            }
-                            metadata.headers.insert(key, val);
-                        }
-                    }
-                }
-                // Store translator comments from header as PoExt
-                if !block.translator_comments.is_empty() {
-                    metadata.format_ext = Some(FormatExtension::Po(PoExt {
-                        plural_forms_header: plural_forms_header.clone(),
-                        translator_comments: block.translator_comments.clone(),
-                    }));
-                } else {
-                    metadata.format_ext = Some(FormatExtension::Po(PoExt {
-                        plural_forms_header: plural_forms_header.clone(),
-                        translator_comments: Vec::new(),
-                    }));
-                }
-                continue;
-            }
-
-            // Regular entry
-            let key = make_entry_key(&block.msgctxt, &block.msgid);
-
-            let value = if block.msgid_plural.is_some() {
-                // Plural entry
-                let mut ps = PluralSet::default();
-                for (&idx, val) in &block.msgstr_plural {
-                    let category = plural_index_to_category(idx, nplurals);
-                    match category {
-                        "zero" => ps.zero = Some(val.clone()),
-                        "one" => ps.one = Some(val.clone()),
-                        "two" => ps.two = Some(val.clone()),
-                        "few" => ps.few = Some(val.clone()),
-                        "many" => ps.many = Some(val.clone()),
-                        "other" => ps.other = val.clone(),
-                        _ => ps.other = val.clone(),
-                    }
-                }
-                EntryValue::Plural(ps)
-            } else {
-                EntryValue::Simple(block.msgstr.unwrap_or_default())
-            };
-
-            // Store msgid_plural in properties for round-trip fidelity
-            let mut properties = IndexMap::new();
-            if let Some(ref plural) = block.msgid_plural {
-                properties.insert("msgid_plural".to_string(), plural.clone());
-            }
-
-            let mut comments = Vec::new();
-            for c in &block.translator_comments {
-                comments.push(Comment {
-                    text: c.clone(),
-                    role: CommentRole::Translator,
-                    priority: None,
-                    annotates: None,
-                });
-            }
-            for c in &block.extracted_comments {
-                comments.push(Comment {
-                    text: c.clone(),
-                    role: CommentRole::Extracted,
-                    priority: None,
-                    annotates: None,
-                });
-            }
-
-            let source_references = parse_source_refs(&block.references);
-
-            let mut state = None;
-            if block.flags.iter().any(|f| f == "fuzzy") {
-                state = Some(TranslationState::NeedsReview);
-            }
-
-            let mut contexts = Vec::new();
-            if let Some(ref ctx) = block.msgctxt {
-                contexts.push(ContextEntry {
-                    context_type: ContextType::Disambiguation,
-                    value: ctx.clone(),
-                    purpose: None,
-                });
-            }
-
-            let entry = I18nEntry {
-                key: key.clone(),
-                value,
-                comments,
-                contexts,
-                source: Some(block.msgid.clone()),
-                previous_source: block.previous_msgid,
-                previous_comment: None,
-                placeholders: Vec::new(),
-                translatable: None,
-                state,
-                state_qualifier: None,
-                approved: None,
-                obsolete: block.obsolete,
-                max_width: None,
-                min_width: None,
-                max_height: None,
-                min_height: None,
-                size_unit: None,
-                max_bytes: None,
-                min_bytes: None,
-                source_references,
-                flags: block.flags,
-                device_variants: None,
-                alternatives: Vec::new(),
-                properties,
-                resource_type: None,
-                resource_name: None,
-                format_ext: None,
-            };
-
-            entries.insert(key, entry);
-        }
-
-        // Ensure PoExt is always set even if no header block
-        if metadata.format_ext.is_none() {
-            metadata.format_ext = Some(FormatExtension::Po(PoExt {
-                plural_forms_header: None,
-                translator_comments: Vec::new(),
-            }));
-        }
-
-        Ok(I18nResource { metadata, entries })
+    /// The language decides what the numbers of the plural forms mean.
+    fn parse_locale(&self, content: &[u8], locale: &str) -> Result<I18nResource, ParseError> {
+        parse_po(content, Some(locale))
     }
 
     fn capabilities(&self) -> FormatCapabilities {
@@ -533,6 +339,8 @@ impl FormatParser for Parser {
             comments: true,
             context: true,
             source_string: true,
+            exact_plurals: true,
+            obsolete_entries: true,
             translatable_flag: false,
             translation_state: true,
             max_width: false,
@@ -543,8 +351,162 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: true,
             custom_properties: false,
+            ..Default::default()
         }
     }
+}
+
+/// Says that the context of every entry is its key in the app, because the source
+/// text is not. Written by the writer below.
+const KEYS_HEADER: (&str, &str) = ("X-Keys", "msgctxt");
+
+/// Read a PO file, in `locale` if the file does not have to tell.
+fn parse_po(content: &[u8], locale: Option<&str>) -> Result<I18nResource, ParseError> {
+    let text = std::str::from_utf8(content)
+        .map_err(|e| ParseError::InvalidFormat(format!("Invalid UTF-8: {e}")))?;
+
+    let blocks = parse_blocks(text)?;
+    let mut metadata = ResourceMetadata {
+        source_format: FormatId::Po,
+        ..Default::default()
+    };
+    let mut entries: Vec<I18nEntry> = Vec::new();
+    let mut plural_forms_header: Option<String> = None;
+    let mut translator_comments = Vec::new();
+    // The plural texts in their numbered order, until the header is known
+    let mut plurals: Vec<(usize, Vec<String>)> = Vec::new();
+
+    let mut has_keys = false;
+    for block in blocks {
+        // Header block: msgid is empty string
+        if block.msgid.is_empty() && block.msgctxt.is_none() && !block.obsolete {
+            // Without a text, these are the comments at the end of the file.
+            if let Some(ref msgstr) = block.msgstr {
+                translator_comments = block.translator_comments;
+                // Parse header lines
+                for header_line in msgstr.split('\n') {
+                    let header_line = header_line.trim();
+                    if header_line.is_empty() {
+                        continue;
+                    }
+                    if let Some(colon_pos) = header_line.find(':') {
+                        let key = header_line[..colon_pos].trim().to_string();
+                        let val = header_line[colon_pos + 1..].trim().to_string();
+
+                        if key == "Language" && !val.is_empty() {
+                            metadata.locale = Some(val.clone());
+                        }
+                        if key == "Plural-Forms" {
+                            plural_forms_header = Some(val.clone());
+                        }
+                        has_keys |= (key.as_str(), val.as_str()) == KEYS_HEADER;
+                        metadata.headers.insert(key, val);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Regular entry
+        let key = match &block.msgctxt {
+            Some(key) if has_keys => key.clone(),
+            _ => make_entry_key(&block.msgctxt, &block.msgid),
+        };
+
+        let value = if block.msgid_plural.is_some() {
+            let count = block.msgstr_plural.keys().max().map_or(0, |last| last + 1);
+            let texts = (0..count)
+                .map(|i| block.msgstr_plural.get(&i).cloned().unwrap_or_default())
+                .collect();
+            plurals.push((entries.len(), texts));
+            EntryValue::Plural(PluralSet::default())
+        } else {
+            EntryValue::Simple(block.msgstr.unwrap_or_default())
+        };
+
+        // Store msgid_plural in properties for round-trip fidelity
+        let mut properties = IndexMap::new();
+        if let Some(ref plural) = block.msgid_plural {
+            properties.insert("msgid_plural".to_string(), plural.clone());
+        }
+
+        let mut comments = Vec::new();
+        for c in &block.translator_comments {
+            comments.push(Comment {
+                text: c.clone(),
+                role: CommentRole::Translator,
+                priority: None,
+                annotates: None,
+            });
+        }
+        for c in &block.extracted_comments {
+            comments.push(Comment {
+                text: c.clone(),
+                role: CommentRole::Extracted,
+                priority: None,
+                annotates: None,
+            });
+        }
+
+        let source_references = parse_source_refs(&block.references);
+
+        let mut state = None;
+        if block.flags.iter().any(|f| f == "fuzzy") {
+            state = Some(TranslationState::NeedsReview);
+        }
+
+        let mut contexts = Vec::new();
+        if let Some(ctx) = block.msgctxt.as_ref().filter(|_| !has_keys) {
+            contexts.push(ContextEntry {
+                context_type: ContextType::Disambiguation,
+                value: ctx.clone(),
+                purpose: None,
+            });
+        }
+
+        entries.push(I18nEntry {
+            key,
+            value,
+            comments,
+            contexts,
+            source: Some(block.msgid.clone()),
+            previous_source: block.previous_msgid,
+            state,
+            obsolete: block.obsolete,
+            source_references,
+            flags: block.flags,
+            properties,
+            ..Default::default()
+        });
+    }
+
+    if let Some(locale) = locale {
+        metadata.locale = Some(locale.to_string());
+    }
+    let plural_count = plurals.iter().map(|(_, texts)| texts.len()).max();
+    if let Some(count) = plural_count {
+        let forms = NumberedForms::read_gettext(
+            metadata.locale.as_deref(),
+            plural_forms_header.as_deref(),
+            count,
+        )
+        .ok_or_else(|| {
+            ParseError::InvalidFormat(format!("no language has {count} plural forms"))
+        })?;
+        for (i, texts) in plurals {
+            entries[i].value = EntryValue::Plural(forms.read(&texts));
+        }
+    }
+    metadata.format_ext = Some(FormatExtension::Po(PoExt {
+        plural_forms_header,
+        translator_comments,
+        plural_count,
+    }));
+
+    Ok(I18nResource {
+        metadata,
+        entries: by_name(entries),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -577,78 +539,94 @@ fn format_po_string(s: &str) -> Vec<String> {
     }
 }
 
-/// Get the nplurals value from a resource's PoExt or headers.
-fn get_nplurals(resource: &I18nResource) -> u32 {
-    if let Some(FormatExtension::Po(ref ext)) = resource.metadata.format_ext {
-        if let Some(ref pf) = ext.plural_forms_header {
-            return parse_nplurals(pf);
-        }
-    }
-    if let Some(pf) = resource.metadata.headers.get("Plural-Forms") {
-        return parse_nplurals(pf);
-    }
-    2
+/// The numbered forms to write: the ones the file was read with, or those of its
+/// language.
+fn numbered_forms(resource: &I18nResource) -> NumberedForms {
+    let locale = resource.metadata.locale.as_deref();
+    let header = resource.metadata.headers.get("Plural-Forms");
+    let own = match &resource.metadata.format_ext {
+        Some(FormatExtension::Po(ext)) => ext.plural_count.and_then(|count| {
+            NumberedForms::read_gettext(locale, header.map(String::as_str), count)
+        }),
+        _ => None,
+    };
+    own.unwrap_or_else(|| NumberedForms::write_gettext(locale, plural_sets(resource)))
 }
 
-/// Map CLDR category back to plural index for a given nplurals count.
-#[allow(dead_code)]
-fn category_to_plural_index(category: &str, nplurals: u32) -> Option<u32> {
-    match nplurals {
-        1 => match category {
-            "other" => Some(0),
-            _ => None,
-        },
-        2 => match category {
-            "one" => Some(0),
-            "other" => Some(1),
-            _ => None,
-        },
-        3 => match category {
-            "one" => Some(0),
-            "few" => Some(1),
-            "other" => Some(2),
-            _ => None,
-        },
-        4 => match category {
-            "one" => Some(0),
-            "few" => Some(1),
-            "many" => Some(2),
-            "other" => Some(3),
-            _ => None,
-        },
-        5 => match category {
-            "one" => Some(0),
-            "two" => Some(1),
-            "few" => Some(2),
-            "many" => Some(3),
-            "other" => Some(4),
-            _ => None,
-        },
-        6 => match category {
-            "zero" => Some(0),
-            "one" => Some(1),
-            "two" => Some(2),
-            "few" => Some(3),
-            "many" => Some(4),
-            "other" => Some(5),
-            _ => None,
-        },
-        _ => None,
+/// The keys to write as the context of their entries. Apple's catalogs have keys
+/// that are not the source text. From other files, only those are needed that
+/// would be the same gettext entry otherwise.
+fn keys_as_context(resource: &I18nResource) -> HashSet<&str> {
+    let has_keys = resource
+        .metadata
+        .headers
+        .get(KEYS_HEADER.0)
+        .is_some_and(|v| v == KEYS_HEADER.1);
+    if resource.metadata.source_format == FormatId::Po && !has_keys {
+        return HashSet::new();
     }
+    let is_keyed = has_keys || resource.metadata.source_format == FormatId::Xcstrings;
+    let mut seen = HashMap::new();
+    for entry in resource.entries.values() {
+        *seen.entry(name_of(entry)).or_insert(0) += 1;
+    }
+    let needs_key = |entry: &&I18nEntry| {
+        let (context, source) = name_of(entry);
+        let is_used = is_keyed && context.is_none();
+        source != entry.key && (is_used || seen[&(context, source)] > 1)
+    };
+    let entries = resource.entries.values().filter(needs_key);
+    entries.map(|entry| entry.key.as_str()).collect()
+}
+
+/// The context and the source text, which are the name of an entry in gettext.
+/// In other files, both can be in the key, see `make_entry_key`.
+fn name_of(entry: &I18nEntry) -> (Option<Cow<'_, str>>, &str) {
+    let context = |kind: ContextType| {
+        let mut contexts = entry.contexts.iter();
+        let context = contexts.find(|c| c.context_type == kind);
+        context.map(|c| c.value.as_str())
+    };
+    let named = entry.key.split_once('\u{4}');
+    let source = match (&entry.source, named) {
+        (Some(source), _) => source,
+        (None, Some((_, source))) => source,
+        (None, None) => &entry.key,
+    };
+    let own = named
+        .filter(|(_, name)| *name == source)
+        .map(|(own, _)| own);
+    let context = match context(ContextType::Disambiguation).or(own) {
+        // Qt tells texts apart by a comment as well.
+        Some(name) => match context(ContextType::Description) {
+            Some(comment) => Some(Cow::Owned(format!("{name}|{comment}"))),
+            None => Some(Cow::Borrowed(name)),
+        },
+        None => None,
+    };
+    (context, source)
 }
 
 impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
         let mut out = String::new();
-        let nplurals = get_nplurals(resource);
+        let forms = numbered_forms(resource);
+
+        let keys = keys_as_context(resource);
 
         // Write header block
-        write_header(&mut out, resource);
+        let is_key = |entry: &I18nEntry| keys.contains(&*entry.key) || name_of(entry).0.is_none();
+        let has_keys = !keys.is_empty() && resource.entries.values().all(is_key);
+        write_header(&mut out, resource, &forms, has_keys);
 
         // Write entries
         for (_key, entry) in &resource.entries {
+            if is_nameless(entry) {
+                continue;
+            }
             out.push('\n');
-            write_entry(&mut out, entry, nplurals);
+            let key = keys.get(entry.key.as_str()).copied();
+            write_entry(&mut out, entry, &forms, key);
         }
 
         Ok(out.into_bytes())
@@ -657,9 +635,34 @@ impl FormatWriter for Writer {
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
     }
+
+    fn content_warnings(&self, resource: &I18nResource) -> Vec<DataLossWarning> {
+        let mut warnings = lost_forms(resource, &numbered_forms(resource), "gettext");
+        let is_lost = |entry: &&I18nEntry| is_nameless(entry) && !entry.value.is_empty();
+        if resource.entries.values().any(|entry| is_lost(&entry)) {
+            warnings.push(DataLossWarning {
+                severity: WarningSeverity::Error,
+                message: "1 entry without a name will be lost: gettext has its header there"
+                    .to_string(),
+                affected_keys: vec![String::new()],
+                lost_attribute: "names".to_string(),
+                count: 1,
+            });
+        }
+        warnings
+    }
 }
 
-fn write_header(out: &mut String, resource: &I18nResource) {
+/// Whether gettext would take an entry for the header. Xcode's catalogs have one
+/// with an empty key.
+fn is_nameless(entry: &I18nEntry) -> bool {
+    let (context, source) = name_of(entry);
+    context.is_none() && source.is_empty()
+}
+
+/// gettext reads the encoding, the language and the plural rule from the header.
+/// A PO file keeps its own header. Any other source gets these fields.
+fn write_header(out: &mut String, resource: &I18nResource, forms: &NumberedForms, has_keys: bool) {
     // Write header translator comments from PoExt
     if let Some(FormatExtension::Po(ref ext)) = resource.metadata.format_ext {
         for comment in &ext.translator_comments {
@@ -670,25 +673,43 @@ fn write_header(out: &mut String, resource: &I18nResource) {
     out.push_str("msgid \"\"\n");
     out.push_str("msgstr \"\"\n");
 
-    // Write headers
-    for (key, val) in &resource.metadata.headers {
+    let metadata = &resource.metadata;
+    let mut headers = metadata.headers.clone();
+    if metadata.source_format != FormatId::Po {
+        headers.clear();
+    }
+    if let Some(locale) = &metadata.locale {
+        headers.insert("Language".to_string(), locale.clone());
+    }
+    for (name, value) in [
+        ("MIME-Version", "1.0"),
+        ("Content-Type", "text/plain; charset=UTF-8"),
+        ("Content-Transfer-Encoding", "8bit"),
+    ] {
+        headers.entry(name.to_string()).or_insert(value.to_string());
+    }
+    if has_keys {
+        headers.insert(KEYS_HEADER.0.to_string(), KEYS_HEADER.1.to_string());
+    }
+    if metadata.source_format != FormatId::Po && plural_sets(resource).next().is_some() {
+        headers
+            .entry("Plural-Forms".to_string())
+            .or_insert(forms.header());
+    }
+    for (key, val) in &headers {
         out.push_str(&format!("\"{}: {}\\n\"\n", po_escape(key), po_escape(val)));
     }
 }
 
-fn write_entry(out: &mut String, entry: &I18nEntry, nplurals: u32) {
+fn write_entry(out: &mut String, entry: &I18nEntry, forms: &NumberedForms, key: Option<&str>) {
     // Write translator comments
     for comment in &entry.comments {
-        match comment.role {
-            CommentRole::Translator => {
-                out.push_str(&format!("# {}\n", comment.text));
-            }
-            CommentRole::Extracted => {
-                out.push_str(&format!("#. {}\n", comment.text));
-            }
-            _ => {
-                out.push_str(&format!("# {}\n", comment.text));
-            }
+        let marker = match comment.role {
+            CommentRole::Extracted => "#.",
+            _ => "#",
+        };
+        for line in comment_lines(&comment.text) {
+            out.push_str(&format!("{marker} {line}\n"));
         }
     }
 
@@ -701,113 +722,54 @@ fn write_entry(out: &mut String, entry: &I18nEntry, nplurals: u32) {
         }
     }
 
-    // Write flags
+    // Write flags. A half translated text is not one to use, which is what
+    // "fuzzy" says.
     if !entry.flags.is_empty() {
         out.push_str(&format!("#, {}\n", entry.flags.join(", ")));
-    } else if entry.state == Some(TranslationState::NeedsReview) {
+    } else if matches!(
+        entry.state,
+        Some(TranslationState::NeedsReview | TranslationState::NeedsTranslation)
+    ) {
         out.push_str("#, fuzzy\n");
     }
 
     // Write previous msgid
     if let Some(ref prev) = entry.previous_source {
-        out.push_str(&format!("#| msgid \"{}\"\n", po_escape(prev)));
+        let marker = if entry.obsolete { "#~|" } else { "#|" };
+        out.push_str(&format!("{marker} msgid \"{}\"\n", po_escape(prev)));
     }
 
-    // Handle obsolete entries
-    if entry.obsolete {
-        if let Some(ref source) = entry.source {
-            out.push_str(&format!("#~ msgid \"{}\"\n", po_escape(source)));
+    let mut texts = String::new();
+    let mut field = |name: &str, text: &str| {
+        for (i, line) in format_po_string(text).iter().enumerate() {
+            let name = if i == 0 {
+                format!("{name} ")
+            } else {
+                String::new()
+            };
+            // Obsolete entries stay in the file behind a marker.
+            let marker = if entry.obsolete { "#~ " } else { "" };
+            texts.push_str(&format!("{marker}{name}{line}\n"));
         }
-        match &entry.value {
-            EntryValue::Simple(val) => {
-                out.push_str(&format!("#~ msgstr \"{}\"\n", po_escape(val)));
-            }
-            _ => {
-                out.push_str("#~ msgstr \"\"\n");
-            }
-        }
-        return;
-    }
+    };
 
-    // Write msgctxt
-    for ctx in &entry.contexts {
-        if ctx.context_type == ContextType::Disambiguation {
-            let lines = format_po_string(&ctx.value);
-            out.push_str(&format!("msgctxt {}\n", lines[0]));
-            for line in &lines[1..] {
-                out.push_str(&format!("{line}\n"));
-            }
-        }
+    let (context, msgid) = name_of(entry);
+    if let Some(context) = key.or(context.as_deref()) {
+        field("msgctxt", &xml_key(context));
     }
-
-    // Write msgid (use source if available, otherwise key)
-    let msgid = entry.source.as_deref().unwrap_or(&entry.key);
-    let lines = format_po_string(msgid);
-    out.push_str(&format!("msgid {}\n", lines[0]));
-    for line in &lines[1..] {
-        out.push_str(&format!("{line}\n"));
-    }
+    field("msgid", &xml_key(msgid));
 
     match &entry.value {
         EntryValue::Plural(ps) => {
-            // Write msgid_plural
-            // We need the plural source form. Check if there's a msgid_plural stored.
-            // For round-trip, we store msgid_plural in entry properties.
-            let msgid_plural = entry
-                .properties
-                .get("msgid_plural")
-                .cloned()
-                .unwrap_or_else(|| {
-                    // Fallback: use msgid + "s" or the source
-                    format!("{msgid}s")
-                });
-            let lines = format_po_string(&msgid_plural);
-            out.push_str(&format!("msgid_plural {}\n", lines[0]));
-            for line in &lines[1..] {
-                out.push_str(&format!("{line}\n"));
-            }
-
-            // Write msgstr[N] for each plural form
-            let categories = [
-                ("zero", &ps.zero),
-                ("one", &ps.one),
-                ("two", &ps.two),
-                ("few", &ps.few),
-                ("many", &ps.many),
-            ];
-
-            for i in 0..nplurals {
-                let category = plural_index_to_category(i, nplurals);
-                let val = match category {
-                    "zero" => ps.zero.as_deref().unwrap_or(""),
-                    "one" => ps.one.as_deref().unwrap_or(""),
-                    "two" => ps.two.as_deref().unwrap_or(""),
-                    "few" => ps.few.as_deref().unwrap_or(""),
-                    "many" => ps.many.as_deref().unwrap_or(""),
-                    "other" => &ps.other,
-                    _ => "",
-                };
-                // Avoid unused variable warning
-                let _ = categories;
-                let lines = format_po_string(val);
-                out.push_str(&format!("msgstr[{}] {}\n", i, lines[0]));
-                for line in &lines[1..] {
-                    out.push_str(&format!("{line}\n"));
-                }
+            let plural = entry.properties.get("msgid_plural");
+            field("msgid_plural", plural.map_or(msgid, String::as_str));
+            for (i, text) in forms.write(ps).into_iter().enumerate() {
+                field(&format!("msgstr[{i}]"), text);
             }
         }
-        EntryValue::Simple(val) => {
-            let lines = format_po_string(val);
-            out.push_str(&format!("msgstr {}\n", lines[0]));
-            for line in &lines[1..] {
-                out.push_str(&format!("{line}\n"));
-            }
-        }
-        _ => {
-            // Arrays and other types aren't natively supported in PO
-            out.push_str("msgstr \"\"\n");
-        }
+        value => field("msgstr", &value.plain_text()),
     }
+    out.push_str(&texts);
 }
 
 #[cfg(test)]
@@ -820,6 +782,7 @@ mod tests {
         assert_eq!(po_escape("say \"hi\""), "say \\\"hi\\\"");
         assert_eq!(po_unescape("hello\\nworld"), "hello\nworld");
         assert_eq!(po_unescape("say \\\"hi\\\""), "say \"hi\"");
+        assert_eq!(po_unescape(r"caf\303\251 \x41 \\n \q"), "café A \\n \\q");
     }
 
     #[test]
@@ -831,13 +794,6 @@ mod tests {
             Some("hello\nworld".to_string())
         );
         assert_eq!(extract_quoted("not quoted"), None);
-    }
-
-    #[test]
-    fn test_parse_nplurals() {
-        assert_eq!(parse_nplurals("nplurals=2; plural=(n != 1);"), 2);
-        assert_eq!(parse_nplurals("nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);"), 3);
-        assert_eq!(parse_nplurals("nplurals=1; plural=0;"), 1);
     }
 
     #[test]

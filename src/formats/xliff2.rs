@@ -1,5 +1,5 @@
 use super::*;
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer as XmlWriter;
 use std::io::Cursor;
@@ -20,19 +20,26 @@ enum ParseState {
     Notes,
     Note,
     Segment,
-    Source,
-    Target,
 }
 
 // Accumulator for a single <unit>
 #[derive(Debug, Default)]
 struct UnitBuilder {
     id: String,
-    source: String,
-    target: Option<String>,
+    translatable: Option<bool>,
+    segments: Vec<Segment>,
     segment_state: Option<String>,
     notes: Vec<NoteBuilder>,
-    properties: IndexMap<String, String>,
+    /// The original code that inline tags stand for, by its id
+    data: IndexMap<String, String>,
+}
+
+#[derive(Debug, Default)]
+struct Segment {
+    source: InlineText,
+    target: Option<InlineText>,
+    /// Only the space between two others
+    is_ignorable: bool,
 }
 
 #[derive(Debug, Default)]
@@ -57,22 +64,73 @@ fn map_xliff2_state(state: &str) -> Option<TranslationState> {
     }
 }
 
+/// Says "translated, but a person has to look at it" in a `subState`, because
+/// XLIFF 2.0 has no state for that. The part before the colon names the tool.
+const NEEDS_REVIEW: &str = "i18n-convert:needs-review";
+
 fn state_to_xliff2(state: &TranslationState) -> &'static str {
     match state {
         TranslationState::New => "initial",
         TranslationState::Translated => "translated",
         TranslationState::Reviewed => "reviewed",
         TranslationState::Final => "final",
-        TranslationState::NeedsReview => "needs-review",
+        TranslationState::NeedsReview => "translated",
         TranslationState::NeedsTranslation => "initial",
         TranslationState::NeedsAdaptation => "initial",
         TranslationState::NeedsL10n => "initial",
-        TranslationState::NeedsReviewAdaptation => "needs-review",
-        TranslationState::NeedsReviewL10n => "needs-review",
-        TranslationState::Stale => "needs-review",
+        TranslationState::NeedsReviewAdaptation => "translated",
+        TranslationState::NeedsReviewL10n => "translated",
+        TranslationState::Stale => "translated",
         TranslationState::Vanished => "initial",
         TranslationState::Obsolete => "initial",
     }
+}
+
+/// An id this writer made for a unit whose key cannot be one.
+fn is_made_id(id: &str) -> bool {
+    id.strip_prefix("key-")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// What an inline tag reads as: the original code it stands for, or what the file
+/// has to show for it.
+fn read_code(e: &BytesStart, data: &IndexMap<String, String>) -> TagText {
+    let code = |reference: &str, shown: &str, equivalent: &str| {
+        let original = get_attr(e, reference.as_bytes()).and_then(|id| data.get(&id).cloned());
+        original
+            .or_else(|| get_attr(e, shown.as_bytes()))
+            .or_else(|| get_attr(e, equivalent.as_bytes()))
+    };
+    match local_name(e).as_str() {
+        // A character that XML cannot hold
+        "cp" => {
+            let code = get_attr(e, b"hex").and_then(|hex| u32::from_str_radix(&hex, 16).ok());
+            TagText::code(code.and_then(char::from_u32).map(String::from))
+        }
+        "pc" => TagText::pair(
+            code("dataRefStart", "dispStart", "equivStart"),
+            code("dataRefEnd", "dispEnd", "equivEnd"),
+        ),
+        "mrk" | "sm" | "em" => TagText::content(),
+        _ => TagText::code(code("dataRef", "disp", "equiv")),
+    }
+}
+
+/// The source and the translation of a unit, and whether all of it is translated.
+fn join_segments(
+    segments: &[Segment],
+) -> Result<(InlineText, Option<InlineText>, bool), ParseError> {
+    let source = InlineText::join(segments.iter().map(|s| &s.source))?;
+    let mut texts = segments.iter().filter(|s| !s.is_ignorable);
+    if !texts.clone().any(|s| s.target.is_some()) {
+        return Ok((source, None, true));
+    }
+    let is_finished = texts.all(|s| s.target.is_some());
+    let target = segments.iter().filter_map(|segment| match &segment.target {
+        None if segment.is_ignorable => Some(&segment.source),
+        target => target.as_ref(),
+    });
+    Ok((source, Some(InlineText::join(target)?), is_finished))
 }
 
 fn map_note_role(category: Option<&str>) -> CommentRole {
@@ -102,10 +160,10 @@ impl FormatParser for Parser {
         let is_xliff_ext = extension == ".xliff" || extension == ".xlf";
 
         if let Ok(s) = std::str::from_utf8(content) {
-            if s.contains("version=\"2.0\"") && s.contains("<xliff") {
-                return Confidence::Definite;
-            }
-            if s.contains("urn:oasis:names:tc:xliff:document:2.0") {
+            let is_version_2 = |tag: &str| {
+                tag.contains("version=\"2.") || tag.contains("urn:oasis:names:tc:xliff:document:2.")
+            };
+            if xliff_tag(s).is_some_and(is_version_2) {
                 return Confidence::Definite;
             }
         }
@@ -120,8 +178,9 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        let mut reader = Reader::from_reader(content);
-        reader.config_mut().trim_text(true);
+        let content = xml_lines(content);
+        let mut reader = Reader::from_reader(&*content);
+        reader.config_mut().expand_empty_elements = true;
 
         let mut metadata = ResourceMetadata {
             source_format: FormatId::Xliff2,
@@ -139,6 +198,10 @@ impl FormatParser for Parser {
 
         // File-level data
         let mut file_original: Option<String> = None;
+        let mut file_count = 0;
+        // xml:space="preserve" on the file and on the current unit
+        let mut file_preserves = false;
+        let mut unit_preserves = false;
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -149,12 +212,16 @@ impl FormatParser for Parser {
 
                     match local_name {
                         "xliff" => {
+                            keep_prefixes(e, &mut metadata);
                             metadata.source_locale = get_attr(e, b"srcLang");
                             metadata.locale = get_attr(e, b"trgLang");
                         }
                         "file" => {
                             state = ParseState::File;
+                            keep_prefixes(e, &mut metadata);
                             file_original = get_attr(e, b"original");
+                            file_count += 1;
+                            file_preserves = preserves_space(e).unwrap_or(false);
                         }
                         "group" => {
                             state_stack.push(state.clone());
@@ -165,9 +232,15 @@ impl FormatParser for Parser {
                         "unit" => {
                             state_stack.push(state.clone());
                             state = ParseState::Unit;
+                            unit_preserves = preserves_space(e).unwrap_or(file_preserves);
                             let id = get_attr(e, b"id").unwrap_or_default();
+                            let id = match get_attr(e, b"name") {
+                                Some(name) if is_made_id(&id) => name,
+                                _ => id,
+                            };
                             current_unit = Some(UnitBuilder {
                                 id,
+                                translatable: get_attr(e, b"translate").map(|v| v == "yes"),
                                 ..Default::default()
                             });
                         }
@@ -186,52 +259,61 @@ impl FormatParser for Parser {
                             });
                             text_buf.clear();
                         }
-                        "segment" => {
+                        "data" => {
+                            let id = get_attr(e, b"id").unwrap_or_default();
+                            let read_tag = |tag: &BytesStart, _| read_code(tag, &IndexMap::new());
+                            let data = read_text_element(&mut reader, e, true, &read_tag)?;
+                            if let Some(ref mut unit) = current_unit {
+                                unit.data.insert(id, data.plain());
+                            }
+                        }
+                        "segment" | "ignorable" => {
                             state_stack.push(state.clone());
                             state = ParseState::Segment;
                             if let Some(ref mut unit) = current_unit {
-                                unit.segment_state = get_attr(e, b"state");
+                                unit.segments.push(Segment {
+                                    is_ignorable: local_name == "ignorable",
+                                    ..Default::default()
+                                });
+                                unit.segment_state = match get_attr(e, b"subState") {
+                                    Some(sub) if sub == NEEDS_REVIEW => {
+                                        Some("needs-review".to_string())
+                                    }
+                                    _ => get_attr(e, b"state").or(unit.segment_state.take()),
+                                };
                             }
                         }
-                        "source" => {
-                            state_stack.push(state.clone());
-                            state = ParseState::Source;
-                            text_buf.clear();
-                        }
-                        "target" => {
-                            state_stack.push(state.clone());
-                            state = ParseState::Target;
-                            text_buf.clear();
+                        // Suggestions of translation memories have these as well.
+                        "source" | "target" if state == ParseState::Segment => {
+                            let preserve = preserves_space(e).unwrap_or(unit_preserves);
+                            if let Some(ref mut unit) = current_unit {
+                                let data = &unit.data;
+                                let read_tag = |tag: &BytesStart, _| read_code(tag, data);
+                                let text = read_text_element(&mut reader, e, preserve, &read_tag)?;
+                                if let Some(segment) = unit.segments.last_mut() {
+                                    if local_name == "source" {
+                                        segment.source = text;
+                                    } else {
+                                        segment.target = Some(text);
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
                 }
                 Ok(Event::Text(ref e)) => {
-                    let t = e.unescape().unwrap_or_default().to_string();
-                    text_buf.push_str(&t);
+                    text_buf.push_str(&event_text(e)?);
                 }
+                Ok(Event::CData(ref e)) => text_buf.push_str(&String::from_utf8_lossy(e)),
                 Ok(Event::End(ref e)) => {
                     let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                     let local_name = tag_name.split(':').next_back().unwrap_or(&tag_name);
 
                     match local_name {
-                        "source" => {
-                            if let Some(ref mut unit) = current_unit {
-                                unit.source = text_buf.clone();
-                            }
-                            text_buf.clear();
-                            state = state_stack.pop().unwrap_or(ParseState::Segment);
-                        }
-                        "target" => {
-                            if let Some(ref mut unit) = current_unit {
-                                unit.target = Some(text_buf.clone());
-                            }
-                            text_buf.clear();
-                            state = state_stack.pop().unwrap_or(ParseState::Segment);
-                        }
                         "note" => {
                             if let Some(mut note) = current_note.take() {
-                                note.text = text_buf.clone();
+                                note.text = without_indentation(&text_buf, false).to_string();
                                 if let Some(ref mut unit) = current_unit {
                                     unit.notes.push(note);
                                 }
@@ -242,7 +324,7 @@ impl FormatParser for Parser {
                         "notes" => {
                             state = state_stack.pop().unwrap_or(ParseState::Unit);
                         }
-                        "segment" => {
+                        "segment" | "ignorable" => {
                             state = state_stack.pop().unwrap_or(ParseState::Unit);
                         }
                         "unit" => {
@@ -258,26 +340,34 @@ impl FormatParser for Parser {
                                     })
                                     .collect();
 
-                                let target_state =
-                                    unit.segment_state.as_deref().and_then(map_xliff2_state);
-
-                                let value = unit
-                                    .target
-                                    .clone()
-                                    .map(EntryValue::Simple)
-                                    .unwrap_or_else(|| EntryValue::Simple(String::new()));
+                                let (source, target, is_finished) = join_segments(&unit.segments)?;
+                                let state = match unit.segment_state.as_deref() {
+                                    _ if !is_finished => Some(TranslationState::NeedsTranslation),
+                                    state => state.and_then(map_xliff2_state),
+                                };
+                                let markup = markup_of(&source, target.as_ref())?;
+                                let value = target.map(|target| target.plain());
+                                let has_data = !unit.data.is_empty();
 
                                 let entry = I18nEntry {
-                                    key: unit.id.clone(),
-                                    value,
+                                    key: unit.id,
+                                    part: file_original.clone(),
+                                    value: EntryValue::Simple(value.unwrap_or_default()),
+                                    markup,
                                     comments,
-                                    source: Some(unit.source),
-                                    state: target_state,
-                                    properties: unit.properties,
+                                    source: Some(source.plain()),
+                                    translatable: unit.translatable,
+                                    state,
+                                    format_ext: has_data.then(|| {
+                                        FormatExtension::Xliff2(Xliff2Ext {
+                                            can_resegment: None,
+                                            original_data: unit.data,
+                                        })
+                                    }),
                                     ..Default::default()
                                 };
 
-                                entries.insert(unit.id, entry);
+                                insert_unique(&mut entries, file_original.as_deref(), entry);
                             }
                             state = state_stack.pop().unwrap_or(ParseState::File);
                         }
@@ -301,6 +391,12 @@ impl FormatParser for Parser {
             buf.clear();
         }
 
+        if file_count < 2 {
+            for entry in entries.values_mut() {
+                entry.part = None;
+            }
+        }
+
         // Set file-level extension
         metadata.format_ext = Some(FormatExtension::Xliff2(Xliff2Ext {
             can_resegment: None,
@@ -321,18 +417,19 @@ impl FormatParser for Parser {
             plurals: false,
             arrays: false,
             comments: true,
-            context: true,
+            context: false,
             source_string: true,
-            translatable_flag: false,
+            translatable_flag: true,
             translation_state: true,
-            max_width: true,
+            max_width: false,
             device_variants: false,
             select_gender: false,
             nested_keys: false,
             inline_markup: true,
-            alternatives: true,
+            alternatives: false,
             source_references: false,
-            custom_properties: true,
+            custom_properties: false,
+            ..Default::default()
         }
     }
 }
@@ -355,9 +452,11 @@ impl FormatWriter for Writer {
         let mut xliff_start = BytesStart::new("xliff");
         xliff_start.push_attribute(("xmlns", "urn:oasis:names:tc:xliff:document:2.0"));
         xliff_start.push_attribute(("version", "2.0"));
-        if let Some(ref sl) = resource.metadata.source_locale {
-            xliff_start.push_attribute(("srcLang", sl.as_str()));
+        let keeps_tags = self.keeps_tags_of(resource.metadata.source_format);
+        if keeps_tags {
+            push_prefixes(&mut xliff_start, &resource.metadata);
         }
+        xliff_start.push_attribute(("srcLang", source_language(resource)));
         if let Some(ref tl) = resource.metadata.locale {
             xliff_start.push_attribute(("trgLang", tl.as_str()));
         }
@@ -365,32 +464,31 @@ impl FormatWriter for Writer {
             .write_event(Event::Start(xliff_start))
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
-        // <file>
-        let mut file_start = BytesStart::new("file");
-        file_start.push_attribute(("id", "f1"));
+        let has_sources = has_sources(resource);
+        let mut number = 0;
+        for (i, (part, units)) in document_files(resource).into_iter().enumerate() {
+            // <file>
+            let mut file_start = BytesStart::new("file");
+            file_start.push_attribute(("id", format!("f{}", i + 1).as_str()));
 
-        // Extract original from extension
-        let original = match &resource.metadata.format_ext {
-            Some(FormatExtension::Xliff2(ext)) => ext.original_data.get("original").cloned(),
-            _ => None,
-        };
+            if let Some(original) = part.or(original_file(&resource.metadata)) {
+                push_text_attr(&mut file_start, "original", original);
+            }
 
-        if let Some(ref orig) = original {
-            file_start.push_attribute(("original", orig.as_str()));
+            writer
+                .write_event(Event::Start(file_start))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+
+            for (id, entry) in units {
+                number += 1;
+                self.write_unit(&mut writer, (number, id), entry, keeps_tags, has_sources)?;
+            }
+
+            // </file>
+            writer
+                .write_event(Event::End(BytesEnd::new("file")))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
         }
-
-        writer
-            .write_event(Event::Start(file_start))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
-
-        for (_key, entry) in &resource.entries {
-            self.write_unit(&mut writer, entry)?;
-        }
-
-        // </file>
-        writer
-            .write_event(Event::End(BytesEnd::new("file")))
-            .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         // </xliff>
         writer
@@ -398,11 +496,15 @@ impl FormatWriter for Writer {
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         drop(writer);
-        Ok(buf)
+        finish_xml(buf)
     }
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
+    }
+
+    fn keeps_tags_of(&self, source: FormatId) -> bool {
+        source == FormatId::Xliff2
     }
 }
 
@@ -410,10 +512,43 @@ impl Writer {
     fn write_unit(
         &self,
         writer: &mut XmlWriter<Cursor<&mut Vec<u8>>>,
+        (number, id): (usize, &str),
         entry: &I18nEntry,
+        keeps_tags: bool,
+        has_sources: bool,
     ) -> Result<(), WriteError> {
+        let target_text = match &entry.value {
+            EntryValue::Simple(s) => s.clone(),
+            EntryValue::Plural(ps) => ps.other.clone(),
+            EntryValue::Array(arr) => arr.join(", "),
+            EntryValue::Select(ss) => ss.cases.get("other").cloned().unwrap_or_default(),
+            EntryValue::MultiVariablePlural(mvp) => mvp.pattern.clone(),
+        };
+        // A segment without <source> is invalid.
+        let source = source_or_own(entry, &target_text, has_sources);
+        let no_data = IndexMap::new();
+        let data = match &entry.format_ext {
+            Some(FormatExtension::Xliff2(ext)) => &ext.original_data,
+            _ => &no_data,
+        };
+        let texts = TextPair::new(entry, source, &target_text, keeps_tags);
+
         let mut unit_start = BytesStart::new("unit");
-        unit_start.push_attribute(("id", entry.key.as_str()));
+        // An id is a single token. Any other key goes into the name.
+        let is_token = |c: char| c.is_ascii_alphanumeric() || "._-:".contains(c);
+        let is_id = !id.is_empty() && id.chars().all(is_token);
+        if is_id && !is_made_id(id) {
+            unit_start.push_attribute(("id", id));
+        } else {
+            unit_start.push_attribute(("id", format!("key-{number}").as_str()));
+            push_text_attr(&mut unit_start, "name", id);
+        }
+        if let Some(translatable) = entry.translatable {
+            unit_start.push_attribute(("translate", if translatable { "yes" } else { "no" }));
+        }
+        if texts.needs_space_preserved() {
+            unit_start.push_attribute(("xml:space", "preserve"));
+        }
         writer
             .write_event(Event::Start(unit_start))
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
@@ -433,15 +568,7 @@ impl Writer {
                     let p_str = priority.to_string();
                     note_start.push_attribute(("priority", p_str.as_str()));
                 }
-                writer
-                    .write_event(Event::Start(note_start))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(&comment.text)))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("note")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
+                write_plain_element(writer, note_start, &comment.text)?;
             }
 
             writer
@@ -449,49 +576,45 @@ impl Writer {
                 .map_err(|e| WriteError::Serialization(e.to_string()))?;
         }
 
+        // The codes that the tags refer to
+        if !data.is_empty() && texts.has_tags() {
+            writer
+                .write_event(Event::Start(BytesStart::new("originalData")))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+            for (id, code) in data {
+                let mut start = BytesStart::new("data");
+                push_text_attr(&mut start, "id", id);
+                write_plain_element(writer, start, code)?;
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new("originalData")))
+                .map_err(|e| WriteError::Serialization(e.to_string()))?;
+        }
+
         // <segment>
         let mut segment_start = BytesStart::new("segment");
         if let Some(ref state) = entry.state {
             segment_start.push_attribute(("state", state_to_xliff2(state)));
+            if matches!(
+                state,
+                TranslationState::NeedsReview
+                    | TranslationState::NeedsReviewAdaptation
+                    | TranslationState::NeedsReviewL10n
+                    | TranslationState::Stale
+            ) {
+                segment_start.push_attribute(("subState", NEEDS_REVIEW));
+            }
         }
         writer
             .write_event(Event::Start(segment_start))
             .map_err(|e| WriteError::Serialization(e.to_string()))?;
 
         // <source>
-        if let Some(ref source) = entry.source {
-            writer
-                .write_event(Event::Start(BytesStart::new("source")))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::Text(BytesText::new(source)))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("source")))
-                .map_err(|e| WriteError::Serialization(e.to_string()))?;
-        }
+        write_text_element(writer, BytesStart::new("source"), texts.source)?;
 
         // <target>
-        let target_text = match &entry.value {
-            EntryValue::Simple(s) => Some(s.clone()),
-            EntryValue::Plural(ps) => Some(ps.other.clone()),
-            EntryValue::Array(arr) => Some(arr.join(", ")),
-            EntryValue::Select(ss) => Some(ss.cases.get("other").cloned().unwrap_or_default()),
-            EntryValue::MultiVariablePlural(mvp) => Some(mvp.pattern.clone()),
-        };
-
-        if let Some(ref text) = target_text {
-            if !text.is_empty() {
-                writer
-                    .write_event(Event::Start(BytesStart::new("target")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(text)))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("target")))
-                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
-            }
+        if !texts.target.text.is_empty() {
+            write_text_element(writer, BytesStart::new("target"), texts.target)?;
         }
 
         // </segment>

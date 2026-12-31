@@ -90,7 +90,11 @@ impl FormatParser for Parser {
 
             let value_str = match value {
                 Value::String(s) => s.clone(),
-                _ => continue,
+                _ => {
+                    return Err(ParseError::InvalidFormat(format!(
+                        "\"{key}\" is no text, and an ARB file only has texts"
+                    )));
+                }
             };
 
             let mut entry = I18nEntry {
@@ -114,6 +118,7 @@ impl FormatParser for Parser {
     fn capabilities(&self) -> FormatCapabilities {
         FormatCapabilities {
             plurals: true,
+            exact_plurals: true,
             arrays: false,
             comments: true,
             context: true,
@@ -127,7 +132,9 @@ impl FormatParser for Parser {
             inline_markup: false,
             alternatives: false,
             source_references: false,
-            custom_properties: true,
+            custom_properties: false,
+            ordinal_plurals: true,
+            ..Default::default()
         }
     }
 }
@@ -315,25 +322,15 @@ impl FormatWriter for Writer {
             let mut meta = Map::new();
             let mut has_meta = false;
 
-            // description from Extracted comments
-            for comment in &entry.comments {
-                if comment.role == CommentRole::Extracted {
-                    meta.insert(
-                        "description".to_string(),
-                        Value::String(comment.text.clone()),
-                    );
-                    has_meta = true;
-                    break;
-                }
+            // An ARB message has one description and one context
+            let notes: Vec<&str> = entry.comments.iter().map(|c| c.text.as_str()).collect();
+            if !notes.is_empty() {
+                meta.insert("description".to_string(), Value::String(notes.join("\n")));
+                has_meta = true;
             }
-
-            // context from contexts
-            for ctx in &entry.contexts {
-                if ctx.context_type == ContextType::Description {
-                    meta.insert("context".to_string(), Value::String(ctx.value.clone()));
-                    has_meta = true;
-                    break;
-                }
+            if let Some(ctx) = entry.contexts.first() {
+                meta.insert("context".to_string(), Value::String(ctx.value.clone()));
+                has_meta = true;
             }
 
             // type and custom fields from ArbExt
@@ -415,6 +412,16 @@ impl FormatWriter for Writer {
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
+    }
+
+    fn content_warnings(&self, resource: &I18nResource) -> Vec<DataLossWarning> {
+        // Flutter turns every name into a Dart method.
+        rejected_names(resource, "Flutter", |name| {
+            name.starts_with(|c: char| c.is_ascii_lowercase() || c == '$')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        })
     }
 }
 

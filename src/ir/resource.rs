@@ -12,6 +12,8 @@ pub struct ResourceMetadata {
     pub source_format: FormatId,
     pub locale: Option<String>,
     pub source_locale: Option<String>,
+    /// Languages the file also holds, whose texts are not in this resource.
+    pub other_locales: Vec<String>,
     pub headers: IndexMap<String, String>,
     pub properties: IndexMap<String, String>,
     pub encoding: Option<String>,

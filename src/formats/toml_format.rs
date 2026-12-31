@@ -29,7 +29,7 @@ impl FormatParser for Parser {
             .ok_or_else(|| ParseError::InvalidFormat("Root must be a TOML table".to_string()))?;
 
         let mut entries = IndexMap::new();
-        flatten_toml_table(table, &mut String::new(), &mut entries);
+        flatten_toml_table(table, "", &mut entries);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -37,7 +37,7 @@ impl FormatParser for Parser {
                 format_ext: Some(FormatExtension::Toml(TomlExt { table_path: None })),
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
@@ -58,6 +58,8 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            ..Default::default()
         }
     }
 }
@@ -65,19 +67,15 @@ impl FormatParser for Parser {
 /// Recursively flatten a TOML table into dot-separated keys.
 fn flatten_toml_table(
     table: &toml::map::Map<String, toml::Value>,
-    prefix: &mut String,
+    prefix: &str,
     entries: &mut IndexMap<String, I18nEntry>,
 ) {
     for (key, value) in table {
-        let full_key = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let full_key = join_key(prefix, key);
 
         match value {
             toml::Value::Table(nested) => {
-                flatten_toml_table(nested, &mut full_key.clone(), entries);
+                flatten_toml_table(nested, &full_key, entries);
             }
             toml::Value::String(s) => {
                 entries.insert(
@@ -144,8 +142,11 @@ fn flatten_toml_table(
                             ..Default::default()
                         },
                     );
+                } else {
+                    let items = arr.iter().enumerate();
+                    let group = items.map(|(i, item)| (position_name(i), item.clone()));
+                    flatten_toml_table(&group.collect(), &full_key, entries);
                 }
-                // Skip arrays with non-scalar elements
             }
             toml::Value::Datetime(dt) => {
                 let s = dt.to_string();
@@ -166,7 +167,7 @@ impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
         let mut root = toml::map::Map::new();
 
-        for entry in resource.entries.values() {
+        for (key, entry) in to_nested(resource) {
             let toml_value = match &entry.value {
                 EntryValue::Simple(s) => toml::Value::String(s.clone()),
                 EntryValue::Plural(ps) => toml::Value::String(ps.other.clone()),
@@ -182,11 +183,12 @@ impl FormatWriter for Writer {
                 EntryValue::MultiVariablePlural(mvp) => toml::Value::String(mvp.pattern.clone()),
             };
 
-            insert_nested_toml(&mut root, &entry.key, toml_value)?;
+            insert_nested_toml(&mut root, &split_key(&key), toml_value)?;
         }
 
-        let toml_str = toml::to_string_pretty(&toml::Value::Table(root))
-            .map_err(|e| WriteError::Serialization(format!("{e}")))?;
+        let root = restore_lists(toml::Value::Table(root));
+        let toml_str =
+            toml::to_string_pretty(&root).map_err(|e| WriteError::Serialization(format!("{e}")))?;
 
         let mut output = toml_str.into_bytes();
         if !output.ends_with(b"\n") {
@@ -200,14 +202,13 @@ impl FormatWriter for Writer {
     }
 }
 
-/// Insert a value into a nested TOML table using a dot-separated key path.
+/// Insert a value into a nested TOML table using the names of its groups and its own.
 fn insert_nested_toml(
     root: &mut toml::map::Map<String, toml::Value>,
-    key: &str,
+    parts: &[String],
     value: toml::Value,
 ) -> Result<(), WriteError> {
-    let parts: Vec<&str> = key.split('.').collect();
-    if parts.len() == 1 {
+    if let [key] = parts {
         if let Some(existing) = root.get(key) {
             if existing.is_table() {
                 let table = root.get_mut(key).unwrap().as_table_mut().unwrap();
@@ -237,7 +238,7 @@ fn insert_nested_toml(
         current = entry.as_table_mut().unwrap();
     }
 
-    let leaf_key = parts[parts.len() - 1];
+    let leaf_key = &parts[parts.len() - 1];
     current.insert(leaf_key.to_string(), value);
     Ok(())
 }

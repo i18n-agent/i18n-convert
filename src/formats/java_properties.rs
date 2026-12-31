@@ -9,87 +9,28 @@ pub struct Writer;
 // ---------------------------------------------------------------------------
 
 /// Unescape a Java .properties value/key.
-/// Handles \n, \t, \\, \=, \:, \#, \!, \<space>, and \uXXXX.
+/// Handles \n, \t, \r, \f and \uXXXX. Any other escaped character stands for
+/// itself, as in `java.util.Properties`.
 fn properties_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let mut chars = s.chars();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.peek().copied() {
-                Some('n') => {
-                    chars.next();
-                    out.push('\n');
-                }
-                Some('t') => {
-                    chars.next();
-                    out.push('\t');
-                }
-                Some('\\') => {
-                    chars.next();
-                    out.push('\\');
-                }
-                Some('=') => {
-                    chars.next();
-                    out.push('=');
-                }
-                Some(':') => {
-                    chars.next();
-                    out.push(':');
-                }
-                Some('#') => {
-                    chars.next();
-                    out.push('#');
-                }
-                Some('!') => {
-                    chars.next();
-                    out.push('!');
-                }
-                Some(' ') => {
-                    chars.next();
-                    out.push(' ');
-                }
-                Some('u') => {
-                    chars.next(); // consume 'u'
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        match chars.peek() {
-                            Some(&c) if c.is_ascii_hexdigit() => {
-                                hex.push(c);
-                                chars.next();
-                            }
-                            _ => break,
-                        }
-                    }
-                    if hex.len() == 4 {
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(unicode_char) = char::from_u32(code) {
-                                out.push(unicode_char);
-                            } else {
-                                out.push_str("\\u");
-                                out.push_str(&hex);
-                            }
-                        } else {
-                            out.push_str("\\u");
-                            out.push_str(&hex);
-                        }
-                    } else {
-                        // Not enough hex digits, emit literally
-                        out.push_str("\\u");
-                        out.push_str(&hex);
-                    }
-                }
-                Some(other) => {
-                    chars.next();
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => {
-                    // Trailing backslash (not a continuation - that's handled before this)
-                    out.push('\\');
-                }
-            }
-        } else {
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => match read_utf16_escape(&mut chars) {
+                Some(character) => out.push(character),
+                None => out.push_str("\\u"),
+            },
+            Some(other) => out.push(other),
+            // Trailing backslash (not a continuation - that's handled before this)
+            None => out.push('\\'),
         }
     }
     out
@@ -109,6 +50,8 @@ fn escape_key(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{c}' => out.push_str("\\f"),
             other => out.push(other),
         }
     }
@@ -132,6 +75,14 @@ fn escape_value(s: &str) -> String {
             }
             '\t' => {
                 out.push_str("\\t");
+                at_start = false;
+            }
+            '\r' => {
+                out.push_str("\\r");
+                at_start = false;
+            }
+            '\u{c}' => {
+                out.push_str("\\f");
                 at_start = false;
             }
             ' ' if at_start => {
@@ -163,6 +114,11 @@ fn join_logical_lines(content: &str) -> Vec<String> {
                 // Don't push the initial empty buffer
             }
             current = line.to_string();
+            // A backslash at the end of a comment does not continue it.
+            if line.trim_start().starts_with(['#', '!']) {
+                logical_lines.push(std::mem::take(&mut current));
+                continue;
+            }
         }
 
         // Check if line ends with an odd number of backslashes (continuation)
@@ -377,7 +333,9 @@ fn write_properties(resource: &I18nResource) -> String {
 
         // Write comments
         for comment in &entry.comments {
-            out.push_str(&format!("# {}\n", comment.text));
+            for line in comment_lines(&comment.text) {
+                out.push_str(&format!("# {line}\n"));
+            }
         }
 
         // Write key = value
@@ -458,6 +416,7 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            ..Default::default()
         }
     }
 }

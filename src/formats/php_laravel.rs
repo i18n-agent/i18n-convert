@@ -106,17 +106,6 @@ enum PhpToken {
     },
 }
 
-/// Skip whitespace characters in the char iterator.
-fn skip_ws(chars: &mut std::iter::Peekable<std::str::Chars>) {
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-        } else {
-            break;
-        }
-    }
-}
-
 /// Parse a PHP quoted string (single or double quoted).
 /// The opening quote should already be consumed; `quote_char` indicates which.
 fn parse_php_string(
@@ -173,10 +162,7 @@ fn try_parse_comment(
             chars.next(); // consume '/'
             chars.next(); // consume '/'
             let mut text = String::new();
-            for c in chars.by_ref() {
-                if c == '\n' {
-                    break;
-                }
+            while let Some(c) = chars.next_if(|c| *c != '\n') {
                 text.push(c);
             }
             Ok(Some(text.trim().to_string()))
@@ -211,6 +197,51 @@ fn try_parse_comment(
     }
 }
 
+enum PhpValue {
+    Text(String),
+    Array(Vec<PhpToken>),
+}
+
+/// Read a string, `[...]` or `array(...)`.
+fn parse_php_value(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+) -> Result<PhpValue, ParseError> {
+    match chars.peek() {
+        Some(&quote @ ('\'' | '"')) => {
+            chars.next();
+            Ok(PhpValue::Text(parse_php_string(chars, quote)?))
+        }
+        Some('[') => {
+            chars.next();
+            Ok(PhpValue::Array(parse_php_array_contents(chars, ']')?))
+        }
+        Some(c) if c.is_ascii_digit() => {
+            let digits = std::iter::from_fn(|| chars.next_if(char::is_ascii_digit));
+            Ok(PhpValue::Text(digits.collect()))
+        }
+        found => {
+            let found = found.copied();
+            for expected in "array".chars() {
+                if chars
+                    .next_if(|c| c.eq_ignore_ascii_case(&expected))
+                    .is_none()
+                {
+                    return Err(ParseError::InvalidFormat(format!(
+                        "Unexpected character {found:?} in PHP array"
+                    )));
+                }
+            }
+            skip_space(chars);
+            match chars.next() {
+                Some('(') => Ok(PhpValue::Array(parse_php_array_contents(chars, ')')?)),
+                _ => Err(ParseError::InvalidFormat(
+                    "Expected '(' after 'array'".to_string(),
+                )),
+            }
+        }
+    }
+}
+
 /// Parse the contents of a PHP array (between `[` and `]` or `array(` and `)`).
 /// Returns a list of PhpTokens representing keys, values, and nested arrays.
 fn parse_php_array_contents(
@@ -219,9 +250,11 @@ fn parse_php_array_contents(
 ) -> Result<Vec<PhpToken>, ParseError> {
     let mut tokens = Vec::new();
     let mut pending_comment: Option<String> = None;
+    // An item without a key gets the next position.
+    let mut next_position = 0;
 
     loop {
-        skip_ws(chars);
+        let has_blank_line = skip_space(chars);
 
         match chars.peek() {
             None => {
@@ -235,7 +268,9 @@ fn parse_php_array_contents(
             }
             Some(&'/') => {
                 if let Some(comment) = try_parse_comment(chars)? {
-                    pending_comment = Some(comment);
+                    let above = pending_comment.take().filter(|_| !has_blank_line);
+                    let above = above.map_or(String::new(), |above| above + "\n");
+                    pending_comment = Some(above + &comment);
                     continue;
                 } else {
                     return Err(ParseError::InvalidFormat(
@@ -243,97 +278,53 @@ fn parse_php_array_contents(
                     ));
                 }
             }
-            Some(&'\'' | &'"') => {
-                let quote = chars.next().expect("peeked successfully");
-                let key = parse_php_string(chars, quote)?;
-
-                skip_ws(chars);
-
-                // Expect '=>'
-                match (chars.next(), chars.next()) {
-                    (Some('='), Some('>')) => {}
-                    _ => {
-                        return Err(ParseError::InvalidFormat(format!(
-                            "Expected '=>' after key '{key}'"
-                        )));
+            Some(_) => {
+                let first = parse_php_value(chars)?;
+                skip_space(chars);
+                let mut ahead = chars.clone();
+                let has_key = (ahead.next(), ahead.next()) == (Some('='), Some('>'));
+                let (key, value) = match first {
+                    PhpValue::Text(key) if has_key => {
+                        *chars = ahead;
+                        skip_space(chars);
+                        (key, parse_php_value(chars)?)
                     }
-                }
+                    value => {
+                        next_position += 1;
+                        (position_name(next_position - 1), value)
+                    }
+                };
+                let comment = pending_comment.take();
+                tokens.push(match value {
+                    PhpValue::Text(value) => PhpToken::Entry {
+                        key,
+                        value,
+                        comment,
+                    },
+                    PhpValue::Array(entries) => PhpToken::NestedArray {
+                        key,
+                        entries,
+                        comment,
+                    },
+                });
 
-                skip_ws(chars);
-
-                // Check if value is a nested array or a string
-                match chars.peek() {
-                    Some(&'[') => {
-                        chars.next(); // consume '['
-                        let nested = parse_php_array_contents(chars, ']')?;
-                        tokens.push(PhpToken::NestedArray {
-                            key,
-                            entries: nested,
-                            comment: pending_comment.take(),
-                        });
-                    }
-                    Some(&'a') => {
-                        // Could be array(...)
-                        let mut lookahead = chars.clone();
-                        let word: String = lookahead.by_ref().take(5).collect();
-                        if word == "array" {
-                            // Check for '('
-                            skip_ws(&mut lookahead);
-                            if lookahead.peek() == Some(&'(') {
-                                // Consume "array(" from the real iterator
-                                for _ in 0..5 {
-                                    chars.next();
-                                }
-                                skip_ws(chars);
-                                if chars.peek() == Some(&'(') {
-                                    chars.next();
-                                }
-                                let nested = parse_php_array_contents(chars, ')')?;
-                                tokens.push(PhpToken::NestedArray {
-                                    key,
-                                    entries: nested,
-                                    comment: pending_comment.take(),
-                                });
-                            } else {
-                                return Err(ParseError::InvalidFormat(
-                                    "Expected '(' after 'array'".to_string(),
-                                ));
-                            }
-                        } else {
-                            return Err(ParseError::InvalidFormat(format!(
-                                "Unexpected token after '=>' for key '{key}'"
-                            )));
-                        }
-                    }
-                    Some(&'\'' | &'"') => {
-                        let vquote = chars.next().expect("peeked successfully");
-                        let value = parse_php_string(chars, vquote)?;
-                        tokens.push(PhpToken::Entry {
-                            key,
-                            value,
-                            comment: pending_comment.take(),
-                        });
-                    }
-                    other => {
-                        return Err(ParseError::InvalidFormat(format!(
-                            "Unexpected character {other:?} after '=>' for key '{key}'"
-                        )));
-                    }
-                }
-
-                skip_ws(chars);
+                skip_space(chars);
 
                 // Optional trailing comma
                 if chars.peek() == Some(&',') {
                     chars.next();
                 }
             }
-            Some(&c) => {
-                return Err(ParseError::InvalidFormat(format!(
-                    "Unexpected character '{c}' in PHP array"
-                )));
-            }
         }
+    }
+}
+
+fn php_comment(text: &str) -> Comment {
+    Comment {
+        text: text.to_string(),
+        role: CommentRole::General,
+        priority: None,
+        annotates: None,
     }
 }
 
@@ -346,25 +337,14 @@ fn flatten_tokens(tokens: &[PhpToken], prefix: &str, entries: &mut IndexMap<Stri
                 value,
                 comment,
             } => {
-                let full_key = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
+                let full_key = join_key(prefix, key);
                 let mut entry = I18nEntry {
                     key: full_key.clone(),
                     value: EntryValue::Simple(value.clone()),
                     ..Default::default()
                 };
-                if let Some(comment_text) = comment {
-                    if !comment_text.is_empty() {
-                        entry.comments.push(Comment {
-                            text: comment_text.clone(),
-                            role: CommentRole::General,
-                            priority: None,
-                            annotates: None,
-                        });
-                    }
+                if let Some(text) = comment.as_ref().filter(|text| !text.is_empty()) {
+                    entry.comments.push(php_comment(text));
                 }
                 entries.insert(full_key, entry);
             }
@@ -373,11 +353,29 @@ fn flatten_tokens(tokens: &[PhpToken], prefix: &str, entries: &mut IndexMap<Stri
                 entries: nested,
                 comment,
             } => {
-                let new_prefix = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
+                let new_prefix = join_key(prefix, key);
+                // A list of texts
+                let text = |(i, token): (usize, &PhpToken)| match token {
+                    PhpToken::Entry {
+                        key,
+                        value,
+                        comment: None,
+                    } if *key == position_name(i) => Some(value.clone()),
+                    _ => None,
                 };
+                let texts: Option<Vec<String>> = nested.iter().enumerate().map(text).collect();
+                if let Some(texts) = texts {
+                    entries.insert(
+                        new_prefix.clone(),
+                        I18nEntry {
+                            key: new_prefix,
+                            value: EntryValue::Array(texts),
+                            comments: comment.iter().map(|c| php_comment(c)).collect(),
+                            ..Default::default()
+                        },
+                    );
+                    continue;
+                }
                 // If there's a comment on the nested array itself, we attach it
                 // to the first entry inside (if any).
                 let _ = comment; // Comments on groups are not directly representable in flat IR
@@ -448,7 +446,7 @@ fn parse_php(content: &str) -> Result<I18nResource, ParseError> {
             format_ext: Some(FormatExtension::PhpLaravel(PhpLaravelExt { quote_style })),
             ..Default::default()
         },
-        entries,
+        entries: from_nested(entries),
     })
 }
 
@@ -470,7 +468,7 @@ fn escape_double_quoted(s: &str) -> String {
     out
 }
 
-/// Build nested structure from dot-separated keys, then write PHP array syntax.
+/// Build nested structure from the keys, then write PHP array syntax.
 fn write_php(resource: &I18nResource) -> String {
     let use_double = matches!(
         &resource.metadata.format_ext,
@@ -480,9 +478,10 @@ fn write_php(resource: &I18nResource) -> String {
     let mut out = String::new();
     out.push_str("<?php\n\nreturn [\n");
 
-    // Build a tree structure from dot-separated keys
-    let tree = build_tree(&resource.entries);
-    write_tree_entries(&tree, &resource.entries, &mut out, 1, use_double);
+    // Build a tree structure from the keys
+    let entries = to_nested(resource);
+    let tree = build_tree(&entries);
+    write_tree_entries(&tree, &entries, &mut out, 1, use_double);
 
     out.push_str("];\n");
     out
@@ -491,23 +490,23 @@ fn write_php(resource: &I18nResource) -> String {
 /// A tree node for reconstructing nested PHP arrays.
 #[derive(Debug)]
 enum TreeNode {
-    Leaf(String), // full dot-separated key to look up in entries
+    Leaf(String), // full key to look up in entries
     Branch(IndexMap<String, TreeNode>),
 }
 
 /// Build a tree of TreeNodes from the flat entries map.
-fn build_tree(entries: &IndexMap<String, I18nEntry>) -> IndexMap<String, TreeNode> {
+fn build_tree(entries: &IndexMap<String, &I18nEntry>) -> IndexMap<String, TreeNode> {
     let mut root: IndexMap<String, TreeNode> = IndexMap::new();
 
-    for (full_key, _entry) in entries {
-        let parts: Vec<&str> = full_key.split('.').collect();
+    for full_key in entries.keys() {
+        let parts = split_key(full_key);
         insert_into_tree(&mut root, &parts, full_key);
     }
 
     root
 }
 
-fn insert_into_tree(node: &mut IndexMap<String, TreeNode>, parts: &[&str], full_key: &str) {
+fn insert_into_tree(node: &mut IndexMap<String, TreeNode>, parts: &[String], full_key: &str) {
     if parts.len() == 1 {
         node.insert(parts[0].to_string(), TreeNode::Leaf(full_key.to_string()));
         return;
@@ -535,7 +534,7 @@ type QuoteStyle = (char, fn(&str) -> String, fn(&str) -> String);
 
 fn write_tree_entries(
     tree: &IndexMap<String, TreeNode>,
-    entries: &IndexMap<String, I18nEntry>,
+    entries: &IndexMap<String, &I18nEntry>,
     out: &mut String,
     indent: usize,
     use_double: bool,
@@ -547,35 +546,47 @@ fn write_tree_entries(
         ('\'', escape_single_quoted, escape_single_quoted)
     };
 
+    let mut next_position = position_name(0);
+    let mut position = 0;
     for (key, node) in tree {
+        // The items of a list have no keys. After a gap, PHP needs the number.
+        let name = match key.strip_prefix('[').and_then(|k| k.strip_suffix(']')) {
+            Some(_) if *key == next_position => String::new(),
+            Some(number) if number.parse::<usize>().is_ok() => format!("{number} => "),
+            _ => format!("{q}{}{q} => ", esc_key(key)),
+        };
+        position += 1;
+        next_position = position_name(position);
         match node {
             TreeNode::Leaf(full_key) => {
                 if let Some(entry) = entries.get(full_key) {
                     // Write comments
                     for comment in &entry.comments {
-                        out.push_str(&format!("{}// {}\n", indent_str, comment.text));
+                        // `?>` ends the PHP code, even inside a comment.
+                        for line in comment_lines(&comment.text.replace("?>", "? >")) {
+                            out.push_str(&format!("{indent_str}// {line}\n"));
+                        }
                     }
 
-                    let value_str = match &entry.value {
-                        EntryValue::Simple(s) => s.clone(),
-                        EntryValue::Plural(ps) => ps.other.clone(),
-                        EntryValue::Array(arr) => arr.join(", "),
-                        EntryValue::Select(ss) => {
-                            ss.cases.values().next().cloned().unwrap_or_default()
+                    let text = |text: &str| format!("{q}{}{q}", esc_val(text));
+                    let value = match &entry.value {
+                        EntryValue::Simple(s) => text(s),
+                        EntryValue::Plural(ps) => text(&ps.other),
+                        EntryValue::Array(texts) => {
+                            let item = |item: &String| format!("{indent_str}    {},\n", text(item));
+                            let items: String = texts.iter().map(item).collect();
+                            format!("[\n{items}{indent_str}]")
                         }
-                        EntryValue::MultiVariablePlural(mvp) => mvp.pattern.clone(),
+                        EntryValue::Select(ss) => {
+                            text(ss.cases.values().next().map_or("", String::as_str))
+                        }
+                        EntryValue::MultiVariablePlural(mvp) => text(&mvp.pattern),
                     };
-
-                    out.push_str(&format!(
-                        "{}{q}{}{q} => {q}{}{q},\n",
-                        indent_str,
-                        esc_key(key),
-                        esc_val(&value_str)
-                    ));
+                    out.push_str(&format!("{indent_str}{name}{value},\n"));
                 }
             }
             TreeNode::Branch(children) => {
-                out.push_str(&format!("{}{q}{}{q} => [\n", indent_str, esc_key(key)));
+                out.push_str(&format!("{indent_str}{name}[\n"));
                 write_tree_entries(children, entries, out, indent + 1, use_double);
                 out.push_str(&format!("{indent_str}],\n"));
             }
@@ -618,7 +629,7 @@ impl FormatParser for Parser {
     fn capabilities(&self) -> FormatCapabilities {
         FormatCapabilities {
             plurals: false,
-            arrays: false,
+            arrays: true,
             comments: true,
             context: false,
             source_string: false,
@@ -632,6 +643,9 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            plain_messages: true,
+            ..Default::default()
         }
     }
 }

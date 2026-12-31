@@ -350,3 +350,30 @@ fn capabilities_are_correct() {
     assert!(!caps.context);
     assert!(!caps.inline_markup);
 }
+
+#[test]
+fn names_the_other_language_columns_and_reads_the_one_asked_for() {
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet();
+    for (col, cell) in ["key", "en", "de", "comment"].iter().enumerate() {
+        sheet.write_string(0, col as u16, *cell).unwrap();
+    }
+    for (col, cell) in ["hello", "Hello", "Hallo", "greeting"].iter().enumerate() {
+        sheet.write_string(1, col as u16, *cell).unwrap();
+    }
+    let xlsx = workbook.save_to_buffer().unwrap();
+    let text = |r: &I18nResource| match &r.entries["hello"].value {
+        EntryValue::Simple(s) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    let english = Parser.parse(&xlsx).unwrap();
+    assert_eq!(text(&english), "Hello");
+    assert_eq!(english.metadata.locale.as_deref(), Some("en"));
+    assert_eq!(english.metadata.other_locales, ["de"]);
+
+    let german = Parser.parse_locale(&xlsx, "de").unwrap();
+    assert_eq!(text(&german), "Hallo");
+    assert_eq!(german.metadata.locale.as_deref(), Some("de"));
+    assert_eq!(german.metadata.other_locales, ["en"]);
+}

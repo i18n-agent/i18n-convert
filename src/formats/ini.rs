@@ -191,8 +191,13 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
 
     // Process plural groups (only if they have _other)
     let mut consumed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let keys: std::collections::HashSet<String> = raw_entries
+        .iter()
+        .map(|raw| make_full_key(&raw.section, &raw.key))
+        .collect();
     for (base_key, category_map) in &plural_bases {
-        if !category_map.contains_key("other") {
+        // A text can have the name of the plural as well.
+        if !category_map.contains_key("other") || keys.contains(base_key) {
             // Not a valid plural group; treat each as a regular entry
             for &idx in category_map.values() {
                 non_plural_indices.push(idx);
@@ -311,8 +316,10 @@ fn write_ini(resource: &I18nResource) -> String {
         let section = match &entry.format_ext {
             Some(FormatExtension::Ini(ext)) => ext.section.clone(),
             _ => {
-                // Try to derive section from dotted key
-                key.find('.').map(|dot_pos| key[..dot_pos].to_string())
+                // Try to derive section from dotted key. A name in brackets ends
+                // at the first one.
+                let section = split_group(key).map(|(section, _)| section.to_string());
+                section.filter(|section| !section.contains(['[', ']']))
             }
         };
         sections.entry(section).or_default().push((key, entry));
@@ -359,7 +366,9 @@ fn write_ini(resource: &I18nResource) -> String {
 
             // Write comments
             for comment in &entry.comments {
-                out.push_str(&format!("# {}\n", comment.text));
+                for line in comment_lines(&comment.text) {
+                    out.push_str(&format!("# {line}\n"));
+                }
             }
 
             match &entry.value {
@@ -505,6 +514,7 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            ..Default::default()
         }
     }
 }
@@ -517,6 +527,16 @@ impl FormatWriter for Writer {
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
+    }
+
+    fn content_warnings(&self, resource: &I18nResource) -> Vec<DataLossWarning> {
+        // `=` and `:` end a key, `#` and `;` start a comment, `[` a section.
+        rejected_names(resource, "INI", |name| {
+            !name.is_empty()
+                && !name.contains(['=', ':', '\n', '\r'])
+                && !name.starts_with(['#', ';', '['])
+                && name.trim() == name
+        })
     }
 }
 

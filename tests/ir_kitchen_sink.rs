@@ -14,6 +14,8 @@ fn kitchen_sink_ir() -> I18nResource {
         "simple".to_string(),
         I18nEntry {
             key: "simple".to_string(),
+            path: None,
+            part: None,
             value: EntryValue::Simple("Hello, World!".to_string()),
             comments: vec![
                 Comment {
@@ -41,6 +43,7 @@ fn kitchen_sink_ir() -> I18nResource {
                 purpose: Some("disambiguation".to_string()),
             }],
             source: Some("Hello, World!".to_string()),
+            markup: None,
             previous_source: Some("Hi, World!".to_string()),
             previous_comment: Some("Old comment".to_string()),
             placeholders: vec![],
@@ -244,6 +247,7 @@ fn kitchen_sink_ir() -> I18nResource {
             source_format: FormatId::default(),
             locale: Some("en".to_string()),
             source_locale: Some("en".to_string()),
+            other_locales: Vec::new(),
             headers: {
                 let mut h = IndexMap::new();
                 h.insert(

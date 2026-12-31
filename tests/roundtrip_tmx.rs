@@ -399,3 +399,68 @@ fn writer_omits_empty_target() {
         EntryValue::Simple(String::new())
     );
 }
+
+const THREE_LANGUAGES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tmx version="1.4">
+  <header srclang="EN" datatype="plaintext" segtype="sentence" adminlang="en" creationtool="x" creationtoolversion="1" o-tmf="x"/>
+  <body>
+    <tu tuid="hello">
+      <tuv xml:lang="en"><seg>Hello</seg></tuv>
+      <tuv xml:lang="de"><seg>Hallo</seg></tuv>
+      <tuv xml:lang="fr"><seg>Bonjour</seg></tuv>
+    </tu>
+    <tu tuid="bye">
+      <tuv xml:lang="en"><seg>Bye</seg></tuv>
+      <tuv xml:lang="fr"><seg>Au revoir</seg></tuv>
+    </tu>
+  </body>
+</tmx>"#;
+
+fn text(resource: &I18nResource, key: &str) -> String {
+    match &resource.entries[key].value {
+        EntryValue::Simple(s) => s.clone(),
+        other => panic!("expected a simple text, got {other:?}"),
+    }
+}
+
+#[test]
+fn never_mixes_languages() {
+    let resource = tmx::Parser.parse(THREE_LANGUAGES.as_bytes()).unwrap();
+    assert_eq!(resource.metadata.locale.as_deref(), Some("de"));
+    assert_eq!(text(&resource, "hello"), "Hallo");
+    assert_eq!(text(&resource, "bye"), "", "bye has no German text");
+    assert_eq!(resource.entries["bye"].source.as_deref(), Some("Bye"));
+    assert_eq!(resource.metadata.other_locales, ["fr"]);
+}
+
+#[test]
+fn reads_the_language_asked_for() {
+    let resource = tmx::Parser
+        .parse_locale(THREE_LANGUAGES.as_bytes(), "fr")
+        .unwrap();
+    assert_eq!(resource.metadata.locale.as_deref(), Some("fr"));
+    assert_eq!(text(&resource, "hello"), "Bonjour");
+    assert_eq!(text(&resource, "bye"), "Au revoir");
+    assert_eq!(resource.metadata.other_locales, ["de"]);
+
+    let error = tmx::Parser
+        .parse_locale(THREE_LANGUAGES.as_bytes(), "ja")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("ja") && error.contains("de") && error.contains("fr"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_file_in_one_language_keeps_its_texts() {
+    let one = THREE_LANGUAGES
+        .lines()
+        .filter(|l| !l.contains("\"de\"") && !l.contains("\"fr\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let resource = tmx::Parser.parse(one.as_bytes()).unwrap();
+    assert_eq!(resource.metadata.locale.as_deref(), Some("en"));
+    assert_eq!(text(&resource, "hello"), "Hello");
+}

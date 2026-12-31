@@ -3,6 +3,7 @@ use i18n_convert::formats::Confidence;
 use i18n_convert::formats::FormatParser;
 use i18n_convert::formats::FormatWriter;
 use i18n_convert::ir::*;
+use indexmap::IndexMap;
 
 fn load_fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("tests/fixtures/xliff2/{name}")).expect("fixture file should exist")
@@ -53,12 +54,12 @@ fn capabilities() {
     assert!(caps.comments);
     assert!(caps.source_string);
     assert!(caps.translation_state);
-    assert!(caps.custom_properties);
+    assert!(!caps.custom_properties);
     assert!(caps.inline_markup);
-    assert!(caps.alternatives);
+    assert!(!caps.alternatives);
     assert!(!caps.plurals);
     assert!(!caps.arrays);
-    assert!(!caps.translatable_flag);
+    assert!(caps.translatable_flag);
     assert!(!caps.nested_keys);
 }
 
@@ -401,4 +402,38 @@ fn writer_omits_empty_target() {
         reparsed.entries["untranslated"].value,
         EntryValue::Simple(String::new())
     );
+}
+
+#[test]
+fn needs_review_is_written_with_valid_states() {
+    let entry = |state| I18nEntry {
+        key: "greeting".into(),
+        value: EntryValue::Simple("Hallo".into()),
+        source: Some("Hello".into()),
+        state: Some(state),
+        ..Default::default()
+    };
+    // The only values XLIFF 2.0 allows for `state`
+    let valid = ["initial", "translated", "reviewed", "final"];
+    for state in [
+        TranslationState::New,
+        TranslationState::Translated,
+        TranslationState::NeedsReview,
+        TranslationState::NeedsReviewAdaptation,
+        TranslationState::NeedsReviewL10n,
+        TranslationState::Stale,
+        TranslationState::Reviewed,
+        TranslationState::Final,
+        TranslationState::NeedsTranslation,
+        TranslationState::Obsolete,
+    ] {
+        let resource = I18nResource {
+            metadata: ResourceMetadata::default(),
+            entries: IndexMap::from([("greeting".to_string(), entry(state))]),
+        };
+        let written = String::from_utf8(xliff2::Writer.write(&resource).unwrap()).unwrap();
+        let value = written.split(" state=\"").nth(1).unwrap();
+        let value = &value[..value.find('"').unwrap()];
+        assert!(valid.contains(&value), "{state:?} was written as {value}");
+    }
 }

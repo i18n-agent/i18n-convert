@@ -16,19 +16,55 @@ struct RawEntry {
     comments: Vec<String>,
 }
 
-/// Unquote a NEON string value. Handles single-quoted, double-quoted, and unquoted strings.
-fn unquote_neon(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return trimmed[1..trimmed.len() - 1].to_string();
+/// Read one string at the start of `s`: 'single' (`''` is a quote), "double"
+/// (JSON escapes), or bare up to `end`. Returns it with the rest of the line.
+fn read_string(s: &str, end: fn(&str) -> bool) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    let quote = s.chars().next().filter(|c| "\"'".contains(*c));
+    let Some(quote) = quote else {
+        let stop = s
+            .char_indices()
+            .find(|(i, _)| end(&s[*i..]))
+            .map_or(s.len(), |(i, _)| i);
+        return Some((s[..stop].trim_end().to_string(), &s[stop..]));
+    };
+    let mut chars = s.char_indices().skip(1).peekable();
+    while let Some((i, c)) = chars.next() {
+        if quote == '"' && c == '\\' {
+            chars.next();
+        } else if c == quote {
+            if quote == '\'' && chars.peek().is_some_and(|(_, c)| *c == '\'') {
+                chars.next();
+                continue;
+            }
+            let (body, rest) = (&s[1..i], &s[i + 1..]);
+            let text = if quote == '"' {
+                // `\_` is a no-break space, the one escape JSON does not have.
+                // A tab can stand in the text as it is, which JSON does not allow.
+                let json = body.replace("\\\\", "\u{0}").replace("\\_", "\u{a0}");
+                let json = json.replace('\t', "\\t");
+                serde_json::from_str(&format!("\"{}\"", json.replace('\u{0}', "\\\\"))).ok()?
+            } else {
+                body.replace("''", "'")
+            };
+            return Some((text, rest));
+        }
     }
-    trimmed.to_string()
+    None
 }
 
-/// Parse NEON content into raw entries with dot-separated keys.
+/// A key ends at a colon that is followed by a space or the end of the line.
+fn ends_key(rest: &str) -> bool {
+    rest.strip_prefix(':')
+        .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t']))
+}
+
+/// A bare value ends where a comment starts.
+fn ends_value(rest: &str) -> bool {
+    rest.starts_with(" #") || rest.starts_with("\t#")
+}
+
+/// Parse NEON content into raw entries with the keys of `join_key`.
 fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
     let mut raw_entries: Vec<RawEntry> = Vec::new();
     let mut pending_comments: Vec<String> = Vec::new();
@@ -56,8 +92,14 @@ fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
     }
     let indent_size = indent_unit.unwrap_or(1);
 
-    for line in content.lines() {
+    for (line_index, line) in content.lines().enumerate() {
         let trimmed = line.trim();
+        let unreadable = || {
+            ParseError::InvalidFormat(format!(
+                "Cannot read NEON line {}: {trimmed}",
+                line_index + 1
+            ))
+        };
 
         // Blank lines reset pending comments
         if trimmed.is_empty() {
@@ -100,31 +142,32 @@ fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
         }
 
         // Parse key: value or key: (section header for nesting)
-        if let Some(colon_pos) = trimmed.find(':') {
-            let key_part = trimmed[..colon_pos].trim();
-            let value_part = trimmed[colon_pos + 1..].trim();
-
-            // Build full key from stack
-            let prefix = key_stack
-                .iter()
-                .map(|(_, k)| k.as_str())
-                .collect::<Vec<_>>()
-                .join(".");
-            let full_key = if prefix.is_empty() {
-                key_part.to_string()
-            } else {
-                format!("{prefix}.{key_part}")
+        {
+            let (key_part, rest) = read_string(trimmed, ends_key).ok_or_else(unreadable)?;
+            let value_part = match rest.trim_start().strip_prefix(':') {
+                Some(value) => value.trim(),
+                None => return Err(unreadable()),
             };
 
-            if value_part.is_empty() {
+            // Build full key from stack. The items of a list have names here.
+            let names = key_stack.iter().map(|(_, name)| name).chain([&key_part]);
+            let full_key = names
+                .flat_map(|name| split_positions(name))
+                .fold(String::new(), |group, name| join_key(&group, name));
+
+            if value_part.is_empty() || value_part.starts_with('#') {
                 // This is a section/group key — push onto stack for nesting
-                key_stack.push((current_level, key_part.to_string()));
+                key_stack.push((current_level, key_part));
                 // Comments before a section header annotate the section itself,
                 // not the first child — so consume them here.
                 pending_comments.clear();
             } else {
                 // This is a concrete key-value pair
-                let value = unquote_neon(value_part);
+                let (value, rest) = read_string(value_part, ends_value).ok_or_else(unreadable)?;
+                let rest = rest.trim();
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(unreadable());
+                }
 
                 raw_entries.push(RawEntry {
                     key: full_key,
@@ -144,7 +187,7 @@ fn parse_neon_content(content: &str) -> Result<I18nResource, ParseError> {
             format_ext: Some(FormatExtension::Neon(NeonExt {})),
             ..Default::default()
         },
-        entries,
+        entries: from_nested(entries),
     })
 }
 
@@ -169,8 +212,11 @@ fn group_entries(raw_entries: Vec<RawEntry>) -> Result<IndexMap<String, I18nEntr
     let mut consumed: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     // Process plural groups (only if they have _other)
+    let keys: std::collections::HashSet<&str> =
+        raw_entries.iter().map(|raw| raw.key.as_str()).collect();
     for (base_key, category_map) in &plural_bases {
-        if !category_map.contains_key("other") {
+        // A text can have the name of the plural as well.
+        if !category_map.contains_key("other") || keys.contains(base_key.as_str()) {
             // Not a valid plural group; treat each as a regular entry
             for &idx in category_map.values() {
                 non_plural_indices.push(idx);
@@ -261,61 +307,46 @@ enum NeonNode {
     Branch(IndexMap<String, NeonNode>),
 }
 
-/// Build a tree from flat dot-separated keys.
-fn build_tree(entries: &IndexMap<String, I18nEntry>) -> IndexMap<String, NeonNode> {
+/// Build a tree from the keys.
+fn build_tree(resource: &I18nResource) -> IndexMap<String, NeonNode> {
     let mut root: IndexMap<String, NeonNode> = IndexMap::new();
 
     // First, expand plurals back into suffix keys
     let mut flat_entries: Vec<(String, String, Vec<Comment>)> = Vec::new();
 
-    for (_key, entry) in entries {
+    for (key, entry) in to_nested(resource) {
         match &entry.value {
             EntryValue::Simple(val) => {
-                flat_entries.push((entry.key.clone(), val.clone(), entry.comments.clone()));
+                flat_entries.push((key, val.clone(), entry.comments.clone()));
             }
             EntryValue::Plural(ps) => {
-                // Expand plural into individual suffix keys
-                let comments = entry.comments.clone();
-                if let Some(ref zero) = ps.zero {
-                    flat_entries.push((
-                        format!("{}_zero", entry.key),
-                        zero.clone(),
-                        comments.clone(),
-                    ));
+                // Expand plural into individual suffix keys. The comments are above
+                // the first one.
+                let mut comments = entry.comments.clone();
+                let forms = [&ps.zero, &ps.one, &ps.two, &ps.few, &ps.many];
+                let forms = forms.into_iter().map(Option::as_ref);
+                for (text, (suffix, _)) in forms.chain([Some(&ps.other)]).zip(PLURAL_SUFFIXES) {
+                    if let Some(text) = text {
+                        let comments = std::mem::take(&mut comments);
+                        flat_entries.push((format!("{key}{suffix}"), text.clone(), comments));
+                    }
                 }
-                if let Some(ref one) = ps.one {
-                    flat_entries.push((format!("{}_one", entry.key), one.clone(), Vec::new()));
-                }
-                if let Some(ref two) = ps.two {
-                    flat_entries.push((format!("{}_two", entry.key), two.clone(), Vec::new()));
-                }
-                if let Some(ref few) = ps.few {
-                    flat_entries.push((format!("{}_few", entry.key), few.clone(), Vec::new()));
-                }
-                if let Some(ref many) = ps.many {
-                    flat_entries.push((format!("{}_many", entry.key), many.clone(), Vec::new()));
-                }
-                flat_entries.push((format!("{}_other", entry.key), ps.other.clone(), Vec::new()));
             }
             EntryValue::Array(arr) => {
-                flat_entries.push((entry.key.clone(), arr.join(", "), entry.comments.clone()));
+                flat_entries.push((key, arr.join(", "), entry.comments.clone()));
             }
             EntryValue::Select(ss) => {
                 let val = ss.cases.values().next().cloned().unwrap_or_default();
-                flat_entries.push((entry.key.clone(), val, entry.comments.clone()));
+                flat_entries.push((key, val, entry.comments.clone()));
             }
             EntryValue::MultiVariablePlural(mvp) => {
-                flat_entries.push((
-                    entry.key.clone(),
-                    mvp.pattern.clone(),
-                    entry.comments.clone(),
-                ));
+                flat_entries.push((key, mvp.pattern.clone(), entry.comments.clone()));
             }
         }
     }
 
     for (full_key, value, comments) in flat_entries {
-        let parts: Vec<&str> = full_key.split('.').collect();
+        let parts: Vec<String> = full_key.split('.').map(plain).collect();
         insert_into_tree(&mut root, &parts, value, comments);
     }
 
@@ -324,7 +355,7 @@ fn build_tree(entries: &IndexMap<String, I18nEntry>) -> IndexMap<String, NeonNod
 
 fn insert_into_tree(
     tree: &mut IndexMap<String, NeonNode>,
-    parts: &[&str],
+    parts: &[String],
     value: String,
     comments: Vec<Comment>,
 ) {
@@ -348,8 +379,8 @@ fn insert_into_tree(
 }
 
 /// Write NEON output from the nested tree.
-fn write_neon(entries: &IndexMap<String, I18nEntry>) -> String {
-    let tree = build_tree(entries);
+fn write_neon(resource: &I18nResource) -> String {
+    let tree = build_tree(resource);
     let mut out = String::new();
     write_tree(&tree, 0, &mut out);
     out
@@ -363,43 +394,36 @@ fn write_tree(tree: &IndexMap<String, NeonNode>, depth: usize, out: &mut String)
             NeonNode::Leaf(value, comments) => {
                 // Write comments
                 for comment in comments {
-                    out.push_str(&format!("{}# {}\n", indent, comment.text));
+                    for line in comment_lines(&comment.text) {
+                        out.push_str(&format!("{indent}# {line}\n"));
+                    }
                 }
                 // Determine if quoting is needed
                 let formatted_value = format_neon_value(value);
+                let key = format_neon_value(key);
                 out.push_str(&format!("{indent}{key}: {formatted_value}\n"));
             }
             NeonNode::Branch(sub_tree) => {
-                out.push_str(&format!("{indent}{key}:\n"));
+                out.push_str(&format!("{indent}{}:\n", format_neon_value(key)));
                 write_tree(sub_tree, depth + 1, out);
             }
         }
     }
 }
 
-/// Format a NEON value, adding quotes if necessary.
+/// Write a NEON key or value, quoted unless it is plain text that no reader
+/// can take for a number, a keyword, a list or an entity.
 fn format_neon_value(value: &str) -> String {
-    // Quote if the value contains special characters that could be ambiguous
-    let needs_quoting = value.is_empty()
-        || value.contains('#')
-        || value.contains(':')
-        || value.starts_with('"')
-        || value.starts_with('\'')
-        || value.starts_with(' ')
-        || value.ends_with(' ')
-        || value == "true"
-        || value == "false"
-        || value == "yes"
-        || value == "no"
-        || value == "null"
-        || value.contains('%');
-
-    if needs_quoting {
-        // Use double quotes, escaping inner double quotes
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
+    const KEYWORDS: [&str; 7] = ["true", "false", "yes", "no", "on", "off", "null"];
+    let plain = value.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && !value.contains(|c: char| "#,:=[]{}()`%".contains(c) || c.is_control())
+        && !value.ends_with(' ')
+        && !KEYWORDS.contains(&value.to_ascii_lowercase().as_str());
+    if plain {
         value.to_string()
+    } else {
+        // NEON's double-quoted strings use the escapes of JSON.
+        serde_json::Value::String(value.to_string()).to_string()
     }
 }
 
@@ -439,13 +463,15 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            ..Default::default()
         }
     }
 }
 
 impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
-        let output = write_neon(&resource.entries);
+        let output = write_neon(resource);
         Ok(output.into_bytes())
     }
 
@@ -473,10 +499,10 @@ mod tests {
 
     #[test]
     fn test_unquote_neon() {
-        assert_eq!(unquote_neon("hello"), "hello");
-        assert_eq!(unquote_neon("\"hello\""), "hello");
-        assert_eq!(unquote_neon("'hello'"), "hello");
-        assert_eq!(unquote_neon("  hello  "), "hello");
+        assert_eq!(read_string("hello", ends_value).unwrap().0, "hello");
+        assert_eq!(read_string("\"hello\"", ends_value).unwrap().0, "hello");
+        assert_eq!(read_string("'hello'", ends_value).unwrap().0, "hello");
+        assert_eq!(read_string("  hello  ", ends_value).unwrap().0, "hello");
     }
 
     #[test]

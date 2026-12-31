@@ -46,8 +46,12 @@ pub enum FormatExtension {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AndroidXmlExt {
+    /// The name in the file, if the key has more than that to be unique.
+    pub name: Option<String>,
     pub formatted: Option<bool>,
     pub product: Option<String>,
+    /// Checks of Android Studio to leave out, such as "MissingTranslation"
+    pub tools_ignore: Option<String>,
     pub xml_comments: Vec<String>,
 }
 
@@ -55,6 +59,14 @@ pub struct AndroidXmlExt {
 pub struct XcstringsExt {
     pub extraction_state: Option<String>,
     pub version: Option<String>,
+    /// The catalog has no text for this entry in this language. The value is
+    /// then the key for the source language and empty for any other.
+    pub absent: bool,
+    /// The text as the JSON of the catalog, which has a state for each plural
+    /// form. It is written back unless the text of the entry was changed.
+    pub localization: Option<serde_json::Value>,
+    /// Fields of the entry that only Xcode knows
+    pub other_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -85,12 +97,16 @@ pub struct Xliff1Ext {
     pub datatype: Option<String>,
     pub original: Option<String>,
     pub inline_elements: Vec<String>,
+    /// The XML of the source text in segments, which those in the target refer to.
+    pub seg_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PoExt {
     pub plural_forms_header: Option<String>,
     pub translator_comments: Vec<String>,
+    /// How many forms the plural entries of the file have at most.
+    pub plural_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -124,6 +140,11 @@ pub struct PhpLaravelExt {
 pub struct QtLinguistExt {
     pub numerus: Option<bool>,
     pub extra_elements: IndexMap<String, String>,
+    /// The id of the message, for programs that find their texts by it.
+    pub id: Option<String>,
+    /// The shorter texts of each form, which Qt takes where the first one does not
+    /// fit. A text without a plural has one form.
+    pub length_variants: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

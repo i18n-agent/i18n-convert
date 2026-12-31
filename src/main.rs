@@ -2,7 +2,8 @@ mod cli;
 
 use clap::Parser;
 use cli::Cli;
-use i18n_convert::convert::check_data_loss;
+use i18n_convert::convert::{check_conversion, prepare};
+use i18n_convert::detect::locale_of_path;
 use i18n_convert::formats::FormatRegistry;
 use i18n_convert::ir::WarningSeverity;
 use std::env;
@@ -51,13 +52,31 @@ fn main() {
 
     // Parse
     let source = registry.get(source_id).unwrap();
-    let resource = source.parser.parse(&content).unwrap_or_else(|e| {
-        eprintln!("Error parsing {input}: {e}");
-        std::process::exit(1);
-    });
+    let read = |locale: Option<&String>| {
+        let parsed = match locale {
+            Some(locale) => source.parser.parse_locale(&content, locale),
+            None => source.parser.parse(&content),
+        };
+        parsed.unwrap_or_else(|e| {
+            eprintln!("Error parsing {input}: {e}");
+            std::process::exit(1);
+        })
+    };
+    let mut resource = read(cli.locale.as_ref());
+    // A file that does not say its language can have it in its name.
+    if resource.metadata.locale.is_none() {
+        if let Some(locale) = locale_of_path(std::path::Path::new(input)) {
+            eprintln!("Language: {locale} (from the path)");
+            resource = read(Some(&locale));
+        }
+    }
 
     // Check data loss
-    let warnings = check_data_loss(&resource, &target.writer.capabilities());
+    let mut warnings = check_conversion(&resource, target.writer.as_ref());
+    if cli.locale.is_some() {
+        // The user picked the language, so the others are not lost.
+        warnings.retain(|w| w.lost_attribute != "languages");
+    }
     if !warnings.is_empty() {
         eprintln!("Data loss warnings:");
         for w in &warnings {
@@ -66,7 +85,11 @@ fn main() {
                 WarningSeverity::Warning => "WARN",
                 WarningSeverity::Info => "INFO",
             };
-            eprintln!("  [{icon}] {}", w.message);
+            let hint = match w.lost_attribute.as_str() {
+                "languages" => ". Pick a language with --locale",
+                _ => "",
+            };
+            eprintln!("  [{icon}] {}{hint}", w.message);
         }
 
         if cli.dry_run {
@@ -78,8 +101,8 @@ fn main() {
             let mut user_input = String::new();
             io::stdin().read_line(&mut user_input).unwrap();
             if !user_input.trim().eq_ignore_ascii_case("y") {
-                eprintln!("Aborted.");
-                std::process::exit(0);
+                eprintln!("Aborted. Use --force to convert anyway.");
+                std::process::exit(1);
             }
         }
     } else if cli.dry_run {
@@ -88,6 +111,7 @@ fn main() {
     }
 
     // Write
+    let resource = prepare(resource, target.writer.as_ref());
     let output = target.writer.write(&resource).unwrap_or_else(|e| {
         eprintln!("Error writing output: {e}");
         std::process::exit(1);

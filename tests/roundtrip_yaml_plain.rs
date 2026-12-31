@@ -565,7 +565,7 @@ fn capabilities_match_spec() {
     let caps = parser().capabilities();
     assert!(caps.plurals);
     assert!(caps.arrays);
-    assert!(caps.comments);
+    assert!(!caps.comments);
     assert!(caps.nested_keys);
     assert!(!caps.context);
     assert!(!caps.source_string);

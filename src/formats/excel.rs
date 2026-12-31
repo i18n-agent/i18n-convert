@@ -1,5 +1,7 @@
 use super::*;
+use regex::Regex;
 use std::io::Cursor;
+use std::sync::LazyLock;
 
 pub struct Parser;
 pub struct Writer;
@@ -25,30 +27,12 @@ fn detect_column_role(header: &str) -> Option<ColumnRole> {
         "comment" | "note" | "description" | "notes" | "comments" => Some(ColumnRole::Comment),
         _ => {
             // Locale codes like "en", "en-US", "zh-Hans"
-            if is_locale_code(&lower) {
+            if is_locale_code(header.trim()) {
                 Some(ColumnRole::Value)
             } else {
                 None
             }
         }
-    }
-}
-
-/// Simple check for common locale code patterns.
-fn is_locale_code(s: &str) -> bool {
-    // Matches patterns like "en", "en-us", "zh-hans", "pt-br"
-    let parts: Vec<&str> = s.split('-').collect();
-    match parts.len() {
-        1 => parts[0].len() == 2 && parts[0].chars().all(|c| c.is_ascii_lowercase()),
-        2 => {
-            let lang = parts[0];
-            let region = parts[1];
-            lang.len() == 2
-                && lang.chars().all(|c| c.is_ascii_lowercase())
-                && (region.len() == 2 || region.len() == 4)
-                && region.chars().all(|c| c.is_ascii_alphanumeric())
-        }
-        _ => false,
     }
 }
 
@@ -58,7 +42,16 @@ fn cell_to_string(cell: &calamine::Data) -> Option<String> {
     if cell.is_empty() {
         return None;
     }
-    cell.as_string()
+    static CHARACTER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"_x([0-9A-Fa-f]{4})_").expect("valid regex"));
+    // Excel writes a carriage return as `_x000D_`.
+    let text = cell.as_string()?;
+    let decoded = CHARACTER.replace_all(&text, |found: &regex::Captures| {
+        let code = u32::from_str_radix(&found[1], 16).ok();
+        let character = code.and_then(char::from_u32);
+        character.map_or_else(|| found[0].to_string(), String::from)
+    });
+    Some(decoded.into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -82,124 +75,11 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        use calamine::{DataType, Reader};
+        parse_workbook(content, None)
+    }
 
-        let cursor = Cursor::new(content.to_vec());
-        let mut workbook = calamine::open_workbook_auto_from_rs(cursor).map_err(|e| {
-            ParseError::InvalidFormat(format!("Failed to open Excel workbook: {e}"))
-        })?;
-
-        // Get first sheet
-        let sheet_names = workbook.sheet_names().to_vec();
-        if sheet_names.is_empty() {
-            return Err(ParseError::InvalidFormat(
-                "No sheets found in workbook".to_string(),
-            ));
-        }
-        let sheet_name = sheet_names[0].clone();
-
-        let range = workbook.worksheet_range(&sheet_name).map_err(|e| {
-            ParseError::InvalidFormat(format!("Failed to read sheet '{sheet_name}': {e}"))
-        })?;
-
-        let mut rows_iter = range.rows();
-
-        // First row is the header
-        let header_row = rows_iter.next().ok_or_else(|| {
-            ParseError::InvalidFormat("Sheet is empty — no header row".to_string())
-        })?;
-
-        // Detect column roles from header
-        let mut key_col: Option<usize> = None;
-        let mut value_col: Option<usize> = None;
-        let mut comment_col: Option<usize> = None;
-
-        for (i, cell) in header_row.iter().enumerate() {
-            if let Some(header_text) = cell_to_string(cell) {
-                match detect_column_role(&header_text) {
-                    Some(ColumnRole::Key) if key_col.is_none() => {
-                        key_col = Some(i);
-                    }
-                    Some(ColumnRole::Value) if value_col.is_none() => {
-                        value_col = Some(i);
-                    }
-                    Some(ColumnRole::Comment) if comment_col.is_none() => {
-                        comment_col = Some(i);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let key_col = key_col.ok_or_else(|| {
-            ParseError::InvalidFormat(
-                "No key column found in header row (expected: key, id, name)".to_string(),
-            )
-        })?;
-        let value_col = value_col.ok_or_else(|| {
-            ParseError::InvalidFormat(
-                "No value column found in header row (expected: value, text, translation, or locale code)".to_string(),
-            )
-        })?;
-
-        // Parse data rows
-        let mut entries = IndexMap::new();
-
-        for row in rows_iter {
-            let key = row.get(key_col).and_then(|c| {
-                if c.is_empty() {
-                    None
-                } else {
-                    cell_to_string(c)
-                }
-            });
-
-            let key = match key {
-                Some(k) if !k.is_empty() => k,
-                _ => continue, // Skip rows with empty keys
-            };
-
-            let value = row
-                .get(value_col)
-                .and_then(cell_to_string)
-                .unwrap_or_default();
-
-            let comment_text = comment_col
-                .and_then(|col| row.get(col))
-                .and_then(cell_to_string);
-
-            let mut entry = I18nEntry {
-                key: key.clone(),
-                value: EntryValue::Simple(value),
-                ..Default::default()
-            };
-
-            if let Some(text) = comment_text {
-                if !text.is_empty() {
-                    entry.comments.push(Comment {
-                        text,
-                        role: CommentRole::General,
-                        priority: None,
-                        annotates: None,
-                    });
-                }
-            }
-
-            entries.insert(key, entry);
-        }
-
-        Ok(I18nResource {
-            metadata: ResourceMetadata {
-                source_format: FormatId::Excel,
-                format_ext: Some(FormatExtension::Excel(ExcelExt {
-                    sheet_name: Some(sheet_name),
-                    key_column: Some(key_col as u32),
-                    value_column: Some(value_col as u32),
-                })),
-                ..Default::default()
-            },
-            entries,
-        })
+    fn parse_locale(&self, content: &[u8], locale: &str) -> Result<I18nResource, ParseError> {
+        parse_workbook(content, Some(locale))
     }
 
     fn capabilities(&self) -> FormatCapabilities {
@@ -219,8 +99,164 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            ..Default::default()
         }
     }
+}
+
+/// Reads the column of `wanted`, or the first value or language column.
+fn parse_workbook(content: &[u8], wanted: Option<&str>) -> Result<I18nResource, ParseError> {
+    use calamine::{DataType, Reader};
+
+    let cursor = Cursor::new(content.to_vec());
+    let mut workbook = calamine::open_workbook_auto_from_rs(cursor)
+        .map_err(|e| ParseError::InvalidFormat(format!("Failed to open Excel workbook: {e}")))?;
+
+    // Get first sheet
+    let sheet_names = workbook.sheet_names().to_vec();
+    if sheet_names.is_empty() {
+        return Err(ParseError::InvalidFormat(
+            "No sheets found in workbook".to_string(),
+        ));
+    }
+    let sheet_name = sheet_names[0].clone();
+
+    let range = workbook.worksheet_range(&sheet_name).map_err(|e| {
+        ParseError::InvalidFormat(format!("Failed to read sheet '{sheet_name}': {e}"))
+    })?;
+
+    let mut rows_iter = range.rows();
+
+    // First row is the header
+    let header_row = rows_iter
+        .next()
+        .ok_or_else(|| ParseError::InvalidFormat("Sheet is empty — no header row".to_string()))?;
+
+    // Detect column roles from header
+    let mut key_col: Option<usize> = None;
+    let mut value_col: Option<usize> = None;
+    let mut comment_col: Option<usize> = None;
+    let mut columns: Vec<(usize, String)> = Vec::new();
+
+    for (i, cell) in header_row.iter().enumerate() {
+        if let Some(header_text) = cell_to_string(cell) {
+            if is_locale_code(header_text.trim())
+                && detect_column_role(&header_text) == Some(ColumnRole::Value)
+            {
+                columns.push((i, header_text.trim().to_string()));
+            }
+            match detect_column_role(&header_text) {
+                Some(ColumnRole::Key) if key_col.is_none() => {
+                    key_col = Some(i);
+                }
+                Some(ColumnRole::Value) if value_col.is_none() => {
+                    value_col = Some(i);
+                }
+                Some(ColumnRole::Comment) if comment_col.is_none() => {
+                    comment_col = Some(i);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let key_col = key_col.ok_or_else(|| {
+        ParseError::InvalidFormat(
+            "No key column found in header row (expected: key, id, name)".to_string(),
+        )
+    })?;
+    let value_col = value_col.ok_or_else(|| {
+            ParseError::InvalidFormat(
+                "No value column found in header row (expected: value, text, translation, or locale code)".to_string(),
+            )
+        })?;
+
+    let value_col = match wanted {
+        Some(wanted) if !columns.is_empty() => {
+            let available: Vec<String> = columns.iter().map(|(_, l)| l.clone()).collect();
+            columns
+                .iter()
+                .find(|(_, l)| same_locale(l, wanted))
+                .ok_or_else(|| missing_locale(wanted, &available))?
+                .0
+        }
+        _ => value_col,
+    };
+    let locale = columns
+        .iter()
+        .find(|(i, _)| *i == value_col)
+        .map(|(_, l)| l.clone())
+        .or(wanted.map(str::to_string));
+    // In a table, an empty cell beside the first language is a missing translation.
+    let is_translation = columns.iter().skip(1).any(|(i, _)| *i == value_col);
+    let other_locales = columns
+        .into_iter()
+        .filter(|(i, _)| *i != value_col)
+        .map(|(_, l)| l)
+        .collect();
+
+    // Parse data rows
+    let mut entries = IndexMap::new();
+
+    for row in rows_iter {
+        let key = row.get(key_col).and_then(|c| {
+            if c.is_empty() {
+                None
+            } else {
+                cell_to_string(c)
+            }
+        });
+
+        let key = match key {
+            Some(k) if !k.is_empty() => k,
+            _ => continue, // Skip rows with empty keys
+        };
+
+        let value = row
+            .get(value_col)
+            .and_then(cell_to_string)
+            .unwrap_or_default();
+
+        let comment_text = comment_col
+            .and_then(|col| row.get(col))
+            .and_then(cell_to_string);
+
+        let is_missing = is_translation && value.is_empty();
+        let mut entry = I18nEntry {
+            key: key.clone(),
+            state: is_missing.then_some(TranslationState::NeedsTranslation),
+            value: EntryValue::Simple(value),
+            ..Default::default()
+        };
+
+        if let Some(text) = comment_text {
+            if !text.is_empty() {
+                entry.comments.push(Comment {
+                    text,
+                    role: CommentRole::General,
+                    priority: None,
+                    annotates: None,
+                });
+            }
+        }
+
+        entries.insert(key, entry);
+    }
+
+    Ok(I18nResource {
+        metadata: ResourceMetadata {
+            source_format: FormatId::Excel,
+            locale,
+            other_locales,
+            format_ext: Some(FormatExtension::Excel(ExcelExt {
+                sheet_name: Some(sheet_name),
+                key_column: Some(key_col as u32),
+                value_column: Some(value_col as u32),
+            })),
+            ..Default::default()
+        },
+        entries,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -269,12 +305,7 @@ impl FormatWriter for Writer {
                 .map_err(|e| WriteError::Serialization(format!("Failed to write value: {e}")))?;
 
             if has_comments {
-                let comment_text: String = entry
-                    .comments
-                    .iter()
-                    .map(|c| c.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let comment_text = all_comments(entry);
                 if !comment_text.is_empty() {
                     worksheet.write_string(row, 2, &comment_text).map_err(|e| {
                         WriteError::Serialization(format!("Failed to write comment: {e}"))

@@ -4,10 +4,17 @@ use indexmap::IndexMap;
 #[derive(Debug, Clone, PartialEq)]
 pub struct I18nEntry {
     pub key: String,
+    /// The names of its groups and its own in a nested file, if the dots of the
+    /// key do not tell them: a name can have dots as well.
+    pub path: Option<Vec<String>>,
+    /// The file that it is from, in a document with the texts of several.
+    pub part: Option<String>,
     pub value: EntryValue,
     pub comments: Vec<Comment>,
     pub contexts: Vec<ContextEntry>,
     pub source: Option<String>,
+    /// The value and the source with their inline tags, if they have any.
+    pub markup: Option<Markup>,
     pub previous_source: Option<String>,
     pub previous_comment: Option<String>,
     pub placeholders: Vec<Placeholder>,
@@ -37,10 +44,13 @@ impl Default for I18nEntry {
     fn default() -> Self {
         Self {
             key: String::new(),
+            path: None,
+            part: None,
             value: EntryValue::Simple(String::new()),
             comments: Vec::new(),
             contexts: Vec::new(),
             source: None,
+            markup: None,
             previous_source: None,
             previous_comment: None,
             placeholders: Vec::new(),

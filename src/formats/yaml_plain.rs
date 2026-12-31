@@ -1,3 +1,4 @@
+use super::yaml_rails::is_rails;
 use super::*;
 use indexmap::IndexMap;
 use regex::Regex;
@@ -11,9 +12,6 @@ const PLURAL_KEYS: &[&str] = &["zero", "one", "two", "few", "many", "other"];
 
 /// Locale codes that would indicate a Rails-style YAML file.
 /// We check the first non-comment, non-blank YAML key against these patterns.
-static RE_LOCALE_ROOT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?:\s*$").expect("valid regex"));
-
 static RE_PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{([^}]+)\}").expect("valid regex"));
 
@@ -118,7 +116,7 @@ fn extract_comments_from_text(text: &str) -> IndexMap<usize, Vec<String>> {
     result
 }
 
-/// Build a map from dot-separated key to comment lines by matching key positions
+/// Build a map from the full key to comment lines by matching key positions
 /// in the YAML text.
 fn map_comments_to_keys(text: &str) -> IndexMap<String, Vec<String>> {
     let line_comments = extract_comments_from_text(text);
@@ -138,7 +136,7 @@ fn map_comments_to_keys(text: &str) -> IndexMap<String, Vec<String>> {
 
         // Extract the key from this line
         if let Some(colon_pos) = trimmed.find(':') {
-            let key_part = trimmed[..colon_pos].trim().to_string();
+            let key_part = trimmed[..colon_pos].trim().trim_matches(['"', '\'']);
             if key_part.is_empty() {
                 continue;
             }
@@ -152,14 +150,11 @@ fn map_comments_to_keys(text: &str) -> IndexMap<String, Vec<String>> {
                 }
             }
 
-            current_path.push((indent, key_part));
+            current_path.push((indent, key_part.to_string()));
 
             // Build the full key path
-            let full_key: String = current_path
-                .iter()
-                .map(|(_, k)| k.as_str())
-                .collect::<Vec<_>>()
-                .join(".");
+            let add = |group: String, (_, name): &(usize, String)| join_key(&group, name);
+            let full_key = current_path.iter().fold(String::new(), add);
 
             // Check if this line has associated comments
             if let Some(comments) = line_comments.get(&line_num) {
@@ -183,16 +178,11 @@ fn flatten_yaml(
     key_comments: &IndexMap<String, Vec<String>>,
 ) {
     for (key, value) in mapping {
-        let key_str = match key.as_str() {
-            Some(s) => s,
-            None => continue,
+        let Some(key_str) = yaml_key(key) else {
+            continue;
         };
 
-        let full_key = if prefix.is_empty() {
-            key_str.to_string()
-        } else {
-            format!("{prefix}.{key_str}")
-        };
+        let full_key = join_key(prefix, &key_str);
 
         match value {
             serde_yaml::Value::Mapping(child_map) => {
@@ -238,6 +228,12 @@ fn flatten_yaml(
                     // Recurse into nested mapping
                     flatten_yaml(child_map, &full_key, entries, key_comments);
                 }
+            }
+            // A list of more than texts: each item gets a key of its own.
+            serde_yaml::Value::Sequence(seq) if !seq.iter().all(is_leaf_value) => {
+                let items = seq.iter().enumerate();
+                let group = items.map(|(i, item)| (position_name(i).into(), item.clone()));
+                flatten_yaml(&group.collect(), &full_key, entries, key_comments);
             }
             serde_yaml::Value::Sequence(seq) => {
                 let items: Vec<String> = seq.iter().map(value_to_string).collect();
@@ -314,7 +310,8 @@ fn group_plural_suffix_keys(entries: IndexMap<String, I18nEntry>) -> IndexMap<St
     let mut result = IndexMap::new();
 
     for (base_key, category_map) in &plural_bases {
-        if !category_map.contains_key("other") {
+        // A text can have the name of the plural as well.
+        if !category_map.contains_key("other") || entries.contains_key(base_key) {
             // Not a valid plural group; leave individual keys as-is
             continue;
         }
@@ -384,21 +381,21 @@ fn group_plural_suffix_keys(entries: IndexMap<String, I18nEntry>) -> IndexMap<St
 // Unflatten IR entries back to nested YAML
 // ---------------------------------------------------------------------------
 
-/// Reconstruct nested YAML from flat dot-separated IR entries.
-fn unflatten_to_yaml(entries: &IndexMap<String, I18nEntry>) -> serde_yaml::Mapping {
+/// Reconstruct nested YAML from the entries.
+fn unflatten_to_yaml(resource: &I18nResource) -> serde_yaml::Value {
     let mut root = serde_yaml::Mapping::new();
 
-    for entry in entries.values() {
+    for (key, entry) in to_nested(resource) {
+        let parts = split_key(&key);
         match &entry.value {
             EntryValue::Plural(ps) => {
                 // For plural entries, we write using suffix keys (items_one, items_other)
-                let parts: Vec<&str> = entry.key.split('.').collect();
-                if let Some((&last, parent_parts)) = parts.split_last() {
+                if let Some((last, parent_parts)) = parts.split_last() {
                     let write_suffix =
                         |mapping: &mut serde_yaml::Mapping, suffix: &str, val: &str| {
                             let suffixed_key = format!("{last}_{suffix}");
-                            let key = serde_yaml::Value::String(suffixed_key);
-                            mapping.insert(key, serde_yaml::Value::String(val.to_string()));
+                            let key = yaml_string(&suffixed_key);
+                            mapping.insert(key, yaml_string(val));
                         };
 
                     // Navigate to the parent mapping
@@ -423,23 +420,22 @@ fn unflatten_to_yaml(entries: &IndexMap<String, I18nEntry>) -> serde_yaml::Mappi
                 }
             }
             _ => {
-                let parts: Vec<&str> = entry.key.split('.').collect();
                 insert_nested(&mut root, &parts, &entry.value);
             }
         }
     }
 
-    root
+    restore_lists(serde_yaml::Value::Mapping(root))
 }
 
 /// Navigate to (and create if necessary) the parent mapping for a given path.
 fn get_or_create_parent<'a>(
     root: &'a mut serde_yaml::Mapping,
-    parts: &[&str],
+    parts: &[String],
 ) -> &'a mut serde_yaml::Mapping {
     let mut current = root;
-    for &part in parts {
-        let key = serde_yaml::Value::String(part.to_string());
+    for part in parts {
+        let key = yaml_string(part);
         let child = current
             .entry(key)
             .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
@@ -448,7 +444,7 @@ fn get_or_create_parent<'a>(
             let old_value = child.clone();
             *child = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
             if let serde_yaml::Value::Mapping(ref mut m) = child {
-                m.insert(serde_yaml::Value::String("_content".to_string()), old_value);
+                m.insert(yaml_string("_content"), old_value);
             }
         }
 
@@ -461,22 +457,19 @@ fn get_or_create_parent<'a>(
 }
 
 /// Insert a value into a nested YAML mapping at the given key path.
-fn insert_nested(mapping: &mut serde_yaml::Mapping, parts: &[&str], value: &EntryValue) {
+fn insert_nested(mapping: &mut serde_yaml::Mapping, parts: &[String], value: &EntryValue) {
     if parts.is_empty() {
         return;
     }
 
-    let key = serde_yaml::Value::String(parts[0].to_string());
+    let key = yaml_string(&parts[0]);
 
     if parts.len() == 1 {
         if let Some(existing) = mapping.get(&key) {
             if existing.is_mapping() {
                 let child = mapping.get_mut(&key).unwrap();
                 if let serde_yaml::Value::Mapping(ref mut m) = child {
-                    m.insert(
-                        serde_yaml::Value::String("_content".to_string()),
-                        entry_value_to_yaml(value),
-                    );
+                    m.insert(yaml_string("_content"), entry_value_to_yaml(value));
                 }
                 return;
             }
@@ -492,7 +485,7 @@ fn insert_nested(mapping: &mut serde_yaml::Mapping, parts: &[&str], value: &Entr
             let old_value = child.clone();
             *child = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
             if let serde_yaml::Value::Mapping(ref mut m) = child {
-                m.insert(serde_yaml::Value::String("_content".to_string()), old_value);
+                m.insert(yaml_string("_content"), old_value);
             }
         }
 
@@ -505,58 +498,41 @@ fn insert_nested(mapping: &mut serde_yaml::Mapping, parts: &[&str], value: &Entr
 /// Convert an IR EntryValue to a serde_yaml::Value
 fn entry_value_to_yaml(value: &EntryValue) -> serde_yaml::Value {
     match value {
-        EntryValue::Simple(s) => serde_yaml::Value::String(s.clone()),
+        EntryValue::Simple(s) => yaml_string(s),
         EntryValue::Plural(plural_set) => {
             // For plain YAML, plurals are written as suffix keys
             // This path should not normally be reached (handled in unflatten_to_yaml),
             // but provide a fallback using nested mapping style
             let mut m = serde_yaml::Mapping::new();
             if let Some(ref zero) = plural_set.zero {
-                m.insert(
-                    serde_yaml::Value::String("zero".to_string()),
-                    serde_yaml::Value::String(zero.clone()),
-                );
+                m.insert(yaml_string("zero"), yaml_string(zero));
             }
             if let Some(ref one) = plural_set.one {
-                m.insert(
-                    serde_yaml::Value::String("one".to_string()),
-                    serde_yaml::Value::String(one.clone()),
-                );
+                m.insert(yaml_string("one"), yaml_string(one));
             }
             if let Some(ref two) = plural_set.two {
-                m.insert(
-                    serde_yaml::Value::String("two".to_string()),
-                    serde_yaml::Value::String(two.clone()),
-                );
+                m.insert(yaml_string("two"), yaml_string(two));
             }
             if let Some(ref few) = plural_set.few {
-                m.insert(
-                    serde_yaml::Value::String("few".to_string()),
-                    serde_yaml::Value::String(few.clone()),
-                );
+                m.insert(yaml_string("few"), yaml_string(few));
             }
             if let Some(ref many) = plural_set.many {
-                m.insert(
-                    serde_yaml::Value::String("many".to_string()),
-                    serde_yaml::Value::String(many.clone()),
-                );
+                m.insert(yaml_string("many"), yaml_string(many));
             }
-            m.insert(
-                serde_yaml::Value::String("other".to_string()),
-                serde_yaml::Value::String(plural_set.other.clone()),
-            );
+            m.insert(yaml_string("other"), yaml_string(&plural_set.other));
             serde_yaml::Value::Mapping(m)
         }
         EntryValue::Array(items) => {
-            let seq: Vec<serde_yaml::Value> = items
-                .iter()
-                .map(|s| serde_yaml::Value::String(s.clone()))
-                .collect();
+            let seq: Vec<serde_yaml::Value> = items.iter().map(|s| yaml_string(s)).collect();
             serde_yaml::Value::Sequence(seq)
         }
-        EntryValue::Select(_) | EntryValue::MultiVariablePlural(_) => {
-            serde_yaml::Value::String("[unsupported]".to_string())
-        }
+        EntryValue::Select(ss) => yaml_string(
+            ss.cases
+                .get("other")
+                .map(String::as_str)
+                .unwrap_or_default(),
+        ),
+        EntryValue::MultiVariablePlural(mvp) => yaml_string(&mvp.pattern),
     }
 }
 
@@ -570,21 +546,8 @@ impl FormatParser for Parser {
             return Confidence::None;
         }
 
-        // Distinguish from Rails YAML by checking if the first non-comment,
-        // non-blank line looks like a locale root key (e.g., "en:", "ja:", "zh-Hans:")
-        if let Ok(text) = std::str::from_utf8(content) {
-            let first_line = text.lines().find(|l| {
-                let t = l.trim();
-                !t.is_empty() && !t.starts_with('#')
-            });
-
-            if let Some(line) = first_line {
-                let trimmed = line.trim();
-                if RE_LOCALE_ROOT.is_match(trimmed) {
-                    // Looks like a Rails-style locale root key
-                    return Confidence::Low;
-                }
-            }
+        if std::str::from_utf8(content).is_ok_and(is_rails) {
+            return Confidence::Low;
         }
 
         Confidence::High
@@ -606,8 +569,7 @@ impl FormatParser for Parser {
             });
         }
 
-        let yaml_value: serde_yaml::Value =
-            serde_yaml::from_str(text).map_err(|e| ParseError::Yaml(format!("{e}")))?;
+        let yaml_value = read_yaml(text)?;
 
         let root_mapping = yaml_value
             .as_mapping()
@@ -628,7 +590,7 @@ impl FormatParser for Parser {
                 format_ext: Some(FormatExtension::YamlPlain(YamlPlainExt {})),
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
@@ -636,7 +598,7 @@ impl FormatParser for Parser {
         FormatCapabilities {
             plurals: true,
             arrays: true,
-            comments: true,
+            comments: false,
             context: false,
             source_string: false,
             translatable_flag: false,
@@ -649,18 +611,15 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            ..Default::default()
         }
     }
 }
 
 impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
-        let inner_mapping = unflatten_to_yaml(&resource.entries);
-
-        let yaml_str = serde_yaml::to_string(&serde_yaml::Value::Mapping(inner_mapping))
-            .map_err(|e| WriteError::Serialization(format!("{e}")))?;
-
-        Ok(yaml_str.into_bytes())
+        write_yaml(unflatten_to_yaml(resource))
     }
 
     fn capabilities(&self) -> FormatCapabilities {

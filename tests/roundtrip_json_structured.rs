@@ -374,7 +374,7 @@ fn capabilities_reports_nested_keys() {
     assert!(caps.nested_keys);
     assert!(!caps.plurals);
     assert!(!caps.comments);
-    assert!(!caps.arrays);
+    assert!(caps.arrays);
 }
 
 // ──────────────────────────────────────────────

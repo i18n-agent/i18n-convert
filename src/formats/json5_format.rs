@@ -8,7 +8,7 @@ impl FormatParser for Parser {
         if extension == ".json5" {
             if let Ok(s) = std::str::from_utf8(content) {
                 // Try to parse as JSON5 — if it succeeds, definite match
-                if json5::from_str::<serde_json::Value>(s).is_ok() {
+                if parse_json5(s).is_ok() {
                     return Confidence::Definite;
                 }
             }
@@ -22,14 +22,14 @@ impl FormatParser for Parser {
             .map_err(|e| ParseError::InvalidFormat(format!("Invalid UTF-8: {e}")))?;
 
         let root: serde_json::Value =
-            json5::from_str(s).map_err(|e| ParseError::Json(format!("JSON5 parse error: {e}")))?;
+            parse_json5(s).map_err(|e| ParseError::Json(format!("JSON5 parse error: {e}")))?;
 
         let obj = root
             .as_object()
             .ok_or_else(|| ParseError::InvalidFormat("Root must be a JSON5 object".to_string()))?;
 
         let mut entries = IndexMap::new();
-        flatten_json5_object(obj, &mut String::new(), &mut entries);
+        flatten_json5_object(obj, "", &mut entries);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -39,7 +39,7 @@ impl FormatParser for Parser {
                 })),
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
@@ -60,6 +60,8 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            ..Default::default()
         }
     }
 }
@@ -67,19 +69,15 @@ impl FormatParser for Parser {
 /// Recursively flatten a JSON object (parsed from JSON5) into dot-separated keys.
 fn flatten_json5_object(
     obj: &serde_json::Map<String, serde_json::Value>,
-    prefix: &mut String,
+    prefix: &str,
     entries: &mut IndexMap<String, I18nEntry>,
 ) {
     for (key, value) in obj {
-        let full_key = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let full_key = join_key(prefix, key);
 
         match value {
             serde_json::Value::Object(nested) => {
-                flatten_json5_object(nested, &mut full_key.clone(), entries);
+                flatten_json5_object(nested, &full_key, entries);
             }
             serde_json::Value::String(s) => {
                 entries.insert(
@@ -113,30 +111,19 @@ fn flatten_json5_object(
                     },
                 );
             }
-            serde_json::Value::Array(arr) => {
-                // Convert arrays of scalar values to Array entries
-                let string_items: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| match v {
-                        serde_json::Value::String(s) => Some(s.clone()),
-                        serde_json::Value::Number(n) => Some(n.to_string()),
-                        serde_json::Value::Bool(b) => Some(b.to_string()),
-                        _ => None,
-                    })
-                    .collect();
-
-                if string_items.len() == arr.len() {
+            serde_json::Value::Array(items) => match json_list(items) {
+                Ok(texts) => {
                     entries.insert(
                         full_key.clone(),
                         I18nEntry {
                             key: full_key,
-                            value: EntryValue::Array(string_items),
+                            value: EntryValue::Array(texts),
                             ..Default::default()
                         },
                     );
                 }
-                // Skip arrays with non-scalar elements
-            }
+                Err(group) => flatten_json5_object(&group, &full_key, entries),
+            },
             serde_json::Value::Null => {
                 // Skip null values
             }
@@ -150,7 +137,7 @@ impl FormatWriter for Writer {
         // (JSON is a valid subset of JSON5)
         let mut root = serde_json::Map::new();
 
-        for entry in resource.entries.values() {
+        for (key, entry) in to_nested(resource) {
             let json_value = match &entry.value {
                 EntryValue::Simple(s) => serde_json::Value::String(s.clone()),
                 EntryValue::Plural(ps) => serde_json::Value::String(ps.other.clone()),
@@ -168,10 +155,11 @@ impl FormatWriter for Writer {
                 }
             };
 
-            insert_nested_json5(&mut root, &entry.key, json_value)?;
+            insert_nested_json5(&mut root, &split_key(&key), json_value)?;
         }
 
-        let json = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        let root = restore_lists(serde_json::Value::Object(root));
+        let json = serde_json::to_string_pretty(&root)
             .map_err(|e| WriteError::Serialization(format!("{e}")))?;
 
         let mut output = json.into_bytes();
@@ -186,14 +174,13 @@ impl FormatWriter for Writer {
     }
 }
 
-/// Insert a value into a nested JSON map using a dot-separated key path.
+/// Insert a value into a nested JSON map using the names of its groups and its own.
 fn insert_nested_json5(
     root: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
+    parts: &[String],
     value: serde_json::Value,
 ) -> Result<(), WriteError> {
-    let parts: Vec<&str> = key.split('.').collect();
-    if parts.len() == 1 {
+    if let [key] = parts {
         root.insert(key.to_string(), value);
         return Ok(());
     }
@@ -206,12 +193,13 @@ fn insert_nested_json5(
             .as_object_mut()
             .ok_or_else(|| {
                 WriteError::Serialization(format!(
-                    "Key path conflict: '{part}' is both a value and an object in key '{key}'"
+                    "Key path conflict: '{part}' is both a value and an object in key '{}'",
+                    parts.join(".")
                 ))
             })?;
     }
 
-    let leaf_key = parts[parts.len() - 1];
+    let leaf_key = &parts[parts.len() - 1];
     current.insert(leaf_key.to_string(), value);
     Ok(())
 }

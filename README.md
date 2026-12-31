@@ -104,12 +104,51 @@ When converting between formats with different capabilities, `i18n-convert` warn
 ```bash
 $ i18n-convert plurals.po --to csv
 Data loss warnings:
-  [ERROR] 3 entries use plurals (not supported by CSV)
+  [ERROR] 3 entries have plurals that will be lost
+  [WARN] 3 entries have source strings that will be lost
 
 Proceed? [y/N]
 ```
 
-Use `--force` to skip prompts, or `--dry-run` to see warnings without writing.
+Use `--force` to skip prompts, or `--dry-run` to see warnings without writing. Answering no, or running without a terminal, writes nothing and exits with 1.
+
+### Languages
+
+PO and Qt number their plural forms, and the language decides which number is which. The converter takes it from the file, or from its name or folder (`de.json`, `messages_pt_BR.properties`, `values-ar/strings.xml`, `de.lproj/Localizable.strings`). All six Arabic forms get their place and the header to select them:
+
+```bash
+i18n-convert values-ar/strings.xml --to po -o ar.po
+```
+
+`--locale` names the language of any other file:
+
+```bash
+i18n-convert strings.xml --to po --locale ar -o ar.po
+```
+
+It also picks one language out of a file that has several: a String Catalog, a TMX file, an XLIFF document, or a CSV or Excel table with a column per language.
+
+```bash
+i18n-convert Localizable.xcstrings --to po --locale de -o de.po
+```
+
+Converting a PO, XLIFF or Qt file to an app format such as Android XML or JSON leaves out the entries that are not translated yet, so the app falls back to the source language. A file without any translation, such as a `.pot`, becomes a file in its source language.
+
+### Text and lists
+
+Every text is written the way the target platform reads it. An apostrophe, which Android XML needs escaped, arrives as an apostrophe:
+
+```bash
+$ i18n-convert en.json --to android-xml
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title">It\'s new</string>
+</resources>
+```
+
+A list keeps every text in formats without lists: `sizes` becomes `sizes[0]` and `sizes[1]`, and a list again on the way back, also a `<string-array>` in Android XML.
+
+A key with dots of its own, such as `"Sign in now."` or the flat `"home.title"` of react-intl, stays one key in every nested format. Rails YAML gets groups, which is how `t("home.title")` finds it.
 
 ### List all formats
 
@@ -123,6 +162,7 @@ i18n-convert --list-formats
 |------|-------------|
 | `--to <format>` | Target format (required) |
 | `-o <file>` | Output file (default: stdout) |
+| `--locale <code>` | Language to read, or the language the file is in |
 | `--force` | Skip data loss confirmation |
 | `--dry-run` | Show warnings without writing |
 | `--verbose` | Show conversion details |
@@ -201,6 +241,7 @@ The IR preserves:
 - Arrays, select/gender, multi-variable plurals
 - Comments with roles (developer, translator, extracted)
 - Source strings, translation state, max-width constraints
+- Inline tags such as `<g>`, `<x/>` and `<b>`, apart from the text around them
 - Format-specific extensions for lossless round-trips
 
 ## Adding a New Format
@@ -232,7 +273,7 @@ impl FormatParser for Parser {
             plurals: false,
             nested_keys: true,
             comments: false,
-            // ... (14 capability flags total)
+            // ... see src/ir/capabilities.rs
             ..Default::default()
         }
     }

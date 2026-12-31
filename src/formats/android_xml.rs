@@ -1,5 +1,5 @@
 use super::*;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 
 pub struct Parser;
@@ -9,111 +9,242 @@ pub struct Writer;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Read the full inner text/XML content of an element, including any inline
-/// child elements like `<xliff:g>`. Returns the raw text with inline tags
-/// preserved as-is, plus a list of extracted Placeholder entries.
-fn read_element_content(
-    reader: &mut Reader<&[u8]>,
-) -> Result<(String, Vec<Placeholder>), ParseError> {
-    let mut text = String::new();
-    let mut placeholders = Vec::new();
-    let mut depth: u32 = 1;
-    let mut buf = Vec::new();
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Text(e)) => {
-                let decoded = e.unescape().map_err(|e| ParseError::Xml(e.to_string()))?;
-                text.push_str(&decoded);
-            }
-            Ok(Event::CData(e)) => {
-                let decoded = String::from_utf8_lossy(e.as_ref());
-                text.push_str(&decoded);
-            }
-            Ok(Event::Start(ref e)) => {
-                depth += 1;
-                let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-
-                if tag_name == "xliff:g" || tag_name.ends_with(":g") {
-                    // Extract placeholder metadata from attributes
-                    let id = get_attr(e, b"id");
-                    let example = get_attr(e, b"example");
-
-                    // Read the inner content of the xliff:g tag
-                    let (inner, _) = read_element_content(reader)?;
-                    depth -= 1; // read_element_content consumed the end tag
-
-                    // Build the original syntax representation
-                    let mut original_parts = format!("<{tag_name}");
-                    for attr in e.attributes().flatten() {
-                        let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                        let val = String::from_utf8_lossy(&attr.value).to_string();
-                        original_parts.push_str(&format!(" {key}=\"{val}\""));
-                    }
-                    original_parts.push('>');
-                    original_parts.push_str(&inner);
-                    original_parts.push_str(&format!("</{tag_name}>"));
-
-                    let placeholder_name = id.clone().unwrap_or_else(|| inner.clone());
-
-                    placeholders.push(Placeholder {
-                        name: placeholder_name,
-                        original_syntax: inner.clone(),
-                        placeholder_type: None,
-                        position: None,
-                        example,
-                        description: None,
-                        format: None,
-                        optional_parameters: None,
-                    });
-
-                    // Append the full xliff:g markup to text for lossless output
-                    text.push_str(&original_parts);
-                } else {
-                    // Other inline tags: reconstruct and include literally
-                    let mut tag_str = format!("<{tag_name}");
-                    for attr in e.attributes().flatten() {
-                        let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                        let val = String::from_utf8_lossy(&attr.value).to_string();
-                        tag_str.push_str(&format!(" {key}=\"{val}\""));
-                    }
-                    tag_str.push('>');
-                    text.push_str(&tag_str);
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-                let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                text.push_str(&format!("</{tag_name}>"));
-            }
-            Ok(Event::Empty(ref e)) => {
-                let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                let mut tag_str = format!("<{tag_name}");
-                for attr in e.attributes().flatten() {
-                    let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    let val = String::from_utf8_lossy(&attr.value).to_string();
-                    tag_str.push_str(&format!(" {key}=\"{val}\""));
-                }
-                tag_str.push_str(" />");
-                text.push_str(&tag_str);
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(ParseError::Xml(e.to_string())),
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    Ok((text, placeholders))
+/// Reads string content the way aapt2, the resource compiler, does: backslash
+/// escapes are decoded, whitespace collapses to one space, and double quotes
+/// keep the whitespace inside them.
+#[derive(Default)]
+struct TextReader {
+    read: InlineText,
+    quoted: bool,
+    after_space: bool,
 }
 
-/// Read just the text content of a simple element (like <item>).
-fn read_text_content(reader: &mut Reader<&[u8]>) -> Result<String, ParseError> {
-    let (text, _) = read_element_content(reader)?;
-    Ok(text)
+impl TextReader {
+    fn push(&mut self, raw: &str) -> Result<(), ParseError> {
+        let text = &mut self.read.text;
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            // Other spaces, such as a no-break space, are text.
+            if is_plain_space(c) && !self.quoted {
+                if !self.after_space {
+                    text.push(' ');
+                    self.after_space = true;
+                }
+                continue;
+            }
+            self.after_space = false;
+            match c {
+                '"' => self.quoted = !self.quoted,
+                '\\' => match chars.next() {
+                    Some('n') => text.push('\n'),
+                    Some('t') => text.push('\t'),
+                    Some('u') => text.push(read_utf16_escape(&mut chars).ok_or_else(|| {
+                        let digits: String = chars.as_str().chars().take(4).collect();
+                        ParseError::Xml(format!("invalid unicode escape \\u{digits}"))
+                    })?),
+                    // Any other escaped character stands for itself.
+                    Some(other) => text.push(other),
+                    None => {}
+                },
+                c => text.push(c),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The white space of C's `isspace`
+fn is_plain_space(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\u{b}'
+}
+
+/// A text that stands for another resource: `@string/title`, `?attr/label`
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:@(?:\+?(?:[\w.]+:)?\w+/[\w.]+|null|empty)|\?(?:[\w.]+:)?(?:attr/)?\w[\w.]*)$")
+        .expect("valid regex")
+});
+
+/// Let references to texts of the same file read as those texts.
+fn follow_references(entries: &mut IndexMap<String, I18nEntry>) {
+    let texts: IndexMap<String, String> = entries
+        .iter()
+        .filter_map(|(key, entry)| match &entry.value {
+            EntryValue::Simple(text) => Some((key.clone(), text.clone())),
+            _ => None,
+        })
+        .collect();
+    // A reference can lead to another one, but not in a circle.
+    let follow = |reference: &str| {
+        let mut text = reference;
+        for _ in 0..8 {
+            match text
+                .strip_prefix("@string/")
+                .and_then(|name| texts.get(name))
+            {
+                Some(found) => text = found,
+                None => break,
+            }
+        }
+        (text != reference).then(|| text.to_string())
+    };
+    for entry in entries.values_mut() {
+        let Some(markup) = &mut entry.markup else {
+            continue;
+        };
+        for tag in &mut markup.tags {
+            if REFERENCE.is_match(&tag.xml) {
+                tag.text = follow(&tag.xml).or(tag.text.take());
+            }
+        }
+        if let Some(value) = markup.plain_value() {
+            entry.value = value;
+        }
+    }
+}
+
+/// Tags with a prefix, in practice `<xliff:g>`, are notes for translators. All
+/// others, such as `<b>`, are a part of the text.
+fn is_note(tag: &BytesStart) -> bool {
+    tag.name().prefix().is_some()
+}
+
+/// Read the XML of a text, and the placeholders that `<xliff:g>` marks in it.
+fn read_content(xml: &str) -> Result<(InlineText, Vec<Placeholder>), ParseError> {
+    if REFERENCE.is_match(xml.trim()) {
+        let mut reference = InlineText::default();
+        reference.push_tag(xml.trim(), Some(xml.trim().to_string()))?;
+        return Ok((reference, Vec::new()));
+    }
+    let pieces = pieces(xml)?;
+    let is_styled = pieces.iter().any(|piece| match piece {
+        Piece::Open(_, tag) | Piece::Empty(_, tag) => !is_note(tag),
+        _ => false,
+    });
+    // Space at the ends of a text is dropped, unless it has style tags.
+    let mut out = TextReader {
+        after_space: !is_styled,
+        ..Default::default()
+    };
+    let mut placeholders = Vec::new();
+    // The open tags: whether it is a note, where its content starts, and the
+    // placeholder that it marks.
+    let mut open: Vec<(bool, usize, Option<Placeholder>)> = Vec::new();
+    for piece in pieces {
+        let (xml, is_note) = match piece {
+            Piece::Text(text) => {
+                out.push(&text)?;
+                continue;
+            }
+            Piece::Empty(xml, tag) => (xml, is_note(&tag)),
+            Piece::Open(xml, tag) => {
+                let placeholder = (is_note(&tag) && local_name(&tag) == "g").then(|| Placeholder {
+                    name: get_attr(&tag, b"id").unwrap_or_default(),
+                    original_syntax: String::new(),
+                    placeholder_type: None,
+                    position: None,
+                    example: get_attr(&tag, b"example"),
+                    description: None,
+                    format: None,
+                    optional_parameters: None,
+                });
+                open.push((is_note(&tag), out.read.text.len(), placeholder));
+                (xml, is_note(&tag))
+            }
+            Piece::Close(xml) => {
+                let (is_note, start, placeholder) = open.pop().unwrap_or_default();
+                if let Some(mut placeholder) = placeholder {
+                    let content = &out.read.text[start..];
+                    let content = InlineTag::plain(content, &out.read.tags);
+                    placeholder.original_syntax = content.trim().to_string();
+                    if placeholder.name.is_empty() {
+                        placeholder.name = placeholder.original_syntax.clone();
+                    }
+                    placeholders.push(placeholder);
+                }
+                (xml, is_note)
+            }
+        };
+        let shown = if is_note { "" } else { xml };
+        out.read.push_tag(xml, Some(shown.to_string()))?;
+        out.after_space &= is_note;
+    }
+    let mut read = out.read;
+    if out.after_space && !is_styled {
+        if let Some(space) = read.text.rfind(' ') {
+            read.text.remove(space);
+        }
+    }
+    Ok((read, placeholders))
+}
+
+/// The attribute that tells variants for different devices apart. All variants
+/// have the same name, so it is a part of the key.
+fn product_of(tag: &BytesStart) -> Option<String> {
+    get_attr(tag, b"product").filter(|product| !product.is_empty())
+}
+
+fn key_of(name: &str, product: Option<&str>) -> String {
+    match product {
+        None | Some("default") => name.to_string(),
+        Some(product) => format!("{product}/{name}"),
+    }
+}
+
+fn name_of(entry: &I18nEntry) -> &str {
+    let own = match &entry.format_ext {
+        Some(FormatExtension::AndroidXml(ext)) => ext.name.as_deref(),
+        _ => None,
+    };
+    own.unwrap_or(&entry.key)
+}
+
+/// The element for a value
+fn kind_of(value: &EntryValue) -> &'static str {
+    match value {
+        EntryValue::Plural(_) => "plurals",
+        EntryValue::Array(_) => "string-array",
+        _ => "string",
+    }
+}
+
+fn plural_set(quantities: &[String], texts: Vec<String>) -> PluralSet {
+    let mut set = PluralSet::default();
+    for (quantity, text) in quantities.iter().zip(texts) {
+        match quantity.as_str() {
+            "zero" => set.zero = Some(text),
+            "one" => set.one = Some(text),
+            "two" => set.two = Some(text),
+            "few" => set.few = Some(text),
+            "many" => set.many = Some(text),
+            "other" => set.other = text,
+            _ => {} // ignore unknown quantities
+        }
+    }
+    set
+}
+
+fn xml_error(error: quick_xml::Error) -> ParseError {
+    ParseError::Xml(error.to_string())
+}
+
+/// Read the `<item>` elements in the XML of a list, each with its quantity.
+fn read_items(xml: &str) -> Result<Vec<(String, String)>, ParseError> {
+    let mut reader = Reader::from_str(xml);
+    let mut items = Vec::new();
+    loop {
+        let quantity = |tag: &BytesStart| get_attr(tag, b"quantity").unwrap_or_default();
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(tag) if tag.name().as_ref() == b"item" => {
+                let xml = reader.read_text(tag.name()).map_err(xml_error)?;
+                items.push((quantity(&tag), xml.into_owned()));
+            }
+            Event::Empty(tag) if tag.name().as_ref() == b"item" => {
+                items.push((quantity(&tag), String::new()));
+            }
+            Event::Eof => return Ok(items),
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -134,247 +265,126 @@ impl FormatParser for Parser {
     }
 
     fn parse(&self, content: &[u8]) -> Result<I18nResource, ParseError> {
-        let mut reader = Reader::from_reader(content);
-        reader.config_mut().trim_text(false);
-
+        let content = xml_lines(content);
+        let mut reader = Reader::from_reader(&*content);
+        let mut metadata = ResourceMetadata {
+            source_format: FormatId::AndroidXml,
+            ..Default::default()
+        };
         let mut entries = IndexMap::new();
-        let mut buf = Vec::new();
-        let mut pending_comment: Option<String> = None;
+        let mut comments = Vec::new();
+        let mut has_blank_line = false;
 
         loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Comment(e)) => {
-                    let comment_text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
-                    pending_comment = Some(comment_text);
+            let (tag, is_empty) = match reader.read_event().map_err(xml_error)? {
+                Event::Text(space) => {
+                    has_blank_line = space.iter().filter(|b| **b == b'\n').count() > 1;
+                    continue;
                 }
-
-                Ok(Event::Start(ref e)) => {
-                    let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-
-                    match tag_name.as_str() {
-                        "string" => {
-                            let name = get_attr(e, b"name").ok_or_else(|| {
-                                ParseError::Xml("string missing name attr".into())
-                            })?;
-                            let translatable = get_attr(e, b"translatable");
-                            let formatted = get_attr(e, b"formatted");
-                            let product = get_attr(e, b"product");
-
-                            let (text, placeholders) = read_element_content(&mut reader)?;
-
-                            let mut comments = Vec::new();
-                            if let Some(c) = pending_comment.take() {
-                                comments.push(Comment {
-                                    text: c,
-                                    role: CommentRole::General,
-                                    priority: None,
-                                    annotates: None,
-                                });
-                            }
-
-                            let translatable_bool = translatable
-                                .as_deref()
-                                .map(|v| parse_translatable(v, &name));
-
-                            // Build format extension if we have formatted or product
-                            let format_ext = if formatted.is_some() || product.is_some() {
-                                Some(FormatExtension::AndroidXml(AndroidXmlExt {
-                                    formatted: formatted.as_deref().map(|v| v == "true"),
-                                    product,
-                                    xml_comments: Vec::new(),
-                                }))
-                            } else {
-                                None
-                            };
-
-                            let entry = I18nEntry {
-                                key: name.clone(),
-                                value: EntryValue::Simple(text),
-                                comments,
-                                placeholders,
-                                translatable: translatable_bool,
-                                format_ext,
-                                ..Default::default()
-                            };
-
-                            entries.insert(name, entry);
-                        }
-
-                        "plurals" => {
-                            let name = get_attr(e, b"name").ok_or_else(|| {
-                                ParseError::Xml("plurals missing name attr".into())
-                            })?;
-
-                            let mut comments = Vec::new();
-                            if let Some(c) = pending_comment.take() {
-                                comments.push(Comment {
-                                    text: c,
-                                    role: CommentRole::General,
-                                    priority: None,
-                                    annotates: None,
-                                });
-                            }
-
-                            let mut plural_set = PluralSet::default();
-                            let mut inner_buf = Vec::new();
-
-                            // Read inner <item> elements
-                            loop {
-                                match reader.read_event_into(&mut inner_buf) {
-                                    Ok(Event::Start(ref inner_e)) => {
-                                        let inner_tag =
-                                            String::from_utf8_lossy(inner_e.name().as_ref())
-                                                .to_string();
-                                        if inner_tag == "item" {
-                                            let quantity =
-                                                get_attr(inner_e, b"quantity").unwrap_or_default();
-                                            let text = read_text_content(&mut reader)?;
-
-                                            match quantity.as_str() {
-                                                "zero" => plural_set.zero = Some(text),
-                                                "one" => plural_set.one = Some(text),
-                                                "two" => plural_set.two = Some(text),
-                                                "few" => plural_set.few = Some(text),
-                                                "many" => plural_set.many = Some(text),
-                                                "other" => plural_set.other = text,
-                                                _ => {} // ignore unknown quantities
-                                            }
-                                        }
-                                    }
-                                    Ok(Event::End(ref inner_e)) => {
-                                        let inner_tag =
-                                            String::from_utf8_lossy(inner_e.name().as_ref())
-                                                .to_string();
-                                        if inner_tag == "plurals" {
-                                            break;
-                                        }
-                                    }
-                                    Ok(Event::Eof) => break,
-                                    Err(e) => return Err(ParseError::Xml(e.to_string())),
-                                    _ => {}
-                                }
-                                inner_buf.clear();
-                            }
-
-                            let entry = I18nEntry {
-                                key: name.clone(),
-                                value: EntryValue::Plural(plural_set),
-                                comments,
-                                ..Default::default()
-                            };
-
-                            entries.insert(name, entry);
-                        }
-
-                        "string-array" => {
-                            let name = get_attr(e, b"name").ok_or_else(|| {
-                                ParseError::Xml("string-array missing name attr".into())
-                            })?;
-
-                            let mut comments = Vec::new();
-                            if let Some(c) = pending_comment.take() {
-                                comments.push(Comment {
-                                    text: c,
-                                    role: CommentRole::General,
-                                    priority: None,
-                                    annotates: None,
-                                });
-                            }
-
-                            let mut items = Vec::new();
-                            let mut inner_buf = Vec::new();
-
-                            loop {
-                                match reader.read_event_into(&mut inner_buf) {
-                                    Ok(Event::Start(ref inner_e)) => {
-                                        let inner_tag =
-                                            String::from_utf8_lossy(inner_e.name().as_ref())
-                                                .to_string();
-                                        if inner_tag == "item" {
-                                            let text = read_text_content(&mut reader)?;
-                                            items.push(text);
-                                        }
-                                    }
-                                    Ok(Event::End(ref inner_e)) => {
-                                        let inner_tag =
-                                            String::from_utf8_lossy(inner_e.name().as_ref())
-                                                .to_string();
-                                        if inner_tag == "string-array" {
-                                            break;
-                                        }
-                                    }
-                                    Ok(Event::Eof) => break,
-                                    Err(e) => return Err(ParseError::Xml(e.to_string())),
-                                    _ => {}
-                                }
-                                inner_buf.clear();
-                            }
-
-                            let entry = I18nEntry {
-                                key: name.clone(),
-                                value: EntryValue::Array(items),
-                                comments,
-                                ..Default::default()
-                            };
-
-                            entries.insert(name, entry);
-                        }
-
-                        // resources tag, or anything else - skip
-                        _ => {
-                            // Don't consume the pending comment for non-entry tags
-                        }
+                Event::Comment(comment) => {
+                    // What is above a blank line is not about the next entry.
+                    if std::mem::take(&mut has_blank_line) {
+                        comments.clear();
                     }
+                    comments.push(Comment {
+                        text: String::from_utf8_lossy(&comment).trim().to_string(),
+                        role: CommentRole::General,
+                        priority: None,
+                        annotates: None,
+                    });
+                    continue;
                 }
-
-                Ok(Event::Empty(ref e)) => {
-                    let tag_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    if tag_name == "string" {
-                        // Self-closing <string name="key" /> means empty string
-                        let name = get_attr(e, b"name")
-                            .ok_or_else(|| ParseError::Xml("string missing name attr".into()))?;
-                        let translatable = get_attr(e, b"translatable");
-
-                        let mut comments = Vec::new();
-                        if let Some(c) = pending_comment.take() {
-                            comments.push(Comment {
-                                text: c,
-                                role: CommentRole::General,
-                                priority: None,
-                                annotates: None,
-                            });
-                        }
-
-                        let entry = I18nEntry {
-                            key: name.clone(),
-                            value: EntryValue::Simple(String::new()),
-                            comments,
-                            translatable: translatable
-                                .as_deref()
-                                .map(|v| parse_translatable(v, &name)),
-                            ..Default::default()
-                        };
-
-                        entries.insert(name, entry);
-                    }
-                }
-
-                Ok(Event::Eof) => break,
-                Err(e) => return Err(ParseError::Xml(e.to_string())),
-
-                // Whitespace text, decl, PI, etc.
-                _ => {}
+                Event::Start(tag) => (tag, false),
+                Event::Empty(tag) => (tag, true),
+                Event::Eof => break,
+                _ => continue,
+            };
+            let mut kind = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
+            if kind == "item" && get_attr(&tag, b"type").as_deref() == Some("string") {
+                kind = "string".to_string();
             }
-            buf.clear();
+            match kind.as_str() {
+                "string" | "plurals" | "string-array" => {}
+                "resources" => {
+                    keep_prefixes(&tag, &mut metadata);
+                    // `tools:locale` and `tools:ignore`, for the whole file
+                    for attribute in tag.attributes().flatten() {
+                        let name = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
+                        let value = get_attr(&tag, name.as_bytes());
+                        if let (true, Some(value)) = (name.starts_with("tools:"), value) {
+                            metadata.properties.insert(name, value);
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+
+            let name = get_attr(&tag, b"name")
+                .ok_or_else(|| ParseError::Xml(format!("{kind} missing name attr")))?;
+            let xml = match is_empty {
+                true => String::new(),
+                false => reader
+                    .read_text(tag.name())
+                    .map_err(xml_error)?
+                    .into_owned(),
+            };
+            let items = match kind.as_str() {
+                "string" => vec![(String::new(), xml)],
+                _ => read_items(&xml)?,
+            };
+            let mut quantities = Vec::new();
+            let mut texts = Vec::new();
+            let mut placeholders = Vec::new();
+            for (quantity, xml) in items {
+                let (text, found) = read_content(&xml)?;
+                quantities.push(quantity);
+                texts.push(text);
+                placeholders.extend(found);
+            }
+            let value = |texts: Vec<String>| match kind.as_str() {
+                "string" => EntryValue::Simple(texts.concat()),
+                "plurals" => EntryValue::Plural(plural_set(&quantities, texts)),
+                _ => EntryValue::Array(texts),
+            };
+            let (tagged, tags) = share_tags(&texts)?;
+
+            let product = product_of(&tag);
+            let mut key = key_of(&name, product.as_deref());
+            // A text, a plural and a list can have the same name.
+            let is_other_kind = |other: &I18nEntry| kind_of(&other.value) != kind;
+            if entries.get(&key).is_some_and(is_other_kind) {
+                key = format!("{kind}/{key}");
+            }
+            let formatted = get_attr(&tag, b"formatted").map(|v| v == "true");
+            let ext = AndroidXmlExt {
+                name: Some(name.clone()).filter(|name| *name != key),
+                formatted,
+                product: product.clone(),
+                tools_ignore: get_attr(&tag, b"tools:ignore"),
+                xml_comments: Vec::new(),
+            };
+            let ext = Some(ext).filter(|ext| *ext != AndroidXmlExt::default());
+            let entry = I18nEntry {
+                key,
+                value: value(texts.iter().map(InlineText::plain).collect()),
+                markup: (!tags.is_empty()).then(|| Markup {
+                    value: Some(value(tagged)),
+                    source: None,
+                    tags,
+                }),
+                comments: std::mem::take(&mut comments),
+                placeholders,
+                translatable: get_attr(&tag, b"translatable")
+                    .map(|v| parse_translatable(&v, &name)),
+                format_ext: ext.map(FormatExtension::AndroidXml),
+                ..Default::default()
+            };
+            entries.insert(entry.key.clone(), entry);
         }
 
-        Ok(I18nResource {
-            metadata: ResourceMetadata {
-                source_format: FormatId::AndroidXml,
-                ..Default::default()
-            },
-            entries,
-        })
+        follow_references(&mut entries);
+        Ok(I18nResource { metadata, entries })
     }
 
     fn capabilities(&self) -> FormatCapabilities {
@@ -387,13 +397,15 @@ impl FormatParser for Parser {
             translatable_flag: true,
             translation_state: false,
             max_width: false,
-            device_variants: true,
+            device_variants: false,
             select_gender: false,
             nested_keys: false,
             inline_markup: true,
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            plain_messages: true,
+            ..Default::default()
         }
     }
 }
@@ -402,16 +414,110 @@ impl FormatParser for Parser {
 // Writer — builds output as a string for full control over inline XML
 // ---------------------------------------------------------------------------
 
-/// Escape special XML characters in text content.
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// Write text so that the resource compiler reads back exactly this text.
+fn write_text(content: Tagged) -> String {
+    let tag_at = |c: char| InlineTag::find(content.tags, c);
+    let is_style = |c: char| tag_at(c).is_some_and(|tag| tag.text.as_deref() != Some(""));
+    let is_styled = content.text.chars().any(is_style);
+    let last = content
+        .text
+        .char_indices()
+        .rfind(|(_, c)| tag_at(*c).is_none());
+    let mut out = String::with_capacity(content.text.len() + 16);
+    let mut at_start = true;
+    // A plain space is dropped after another one, and at either end of a text
+    // without style tags.
+    let mut space_is_dropped = !is_styled;
+    for (i, c) in content.text.char_indices() {
+        if let Some(tag) = tag_at(c) {
+            out.push_str(&tag.xml);
+            space_is_dropped &= !is_style(c);
+            continue;
+        }
+        let at_end = !is_styled && last.is_some_and(|(last, _)| last == i);
+        let plain_space = c == ' ' && !space_is_dropped && !at_end;
+        match c {
+            ' ' if plain_space => out.push(' '),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\\' | '\'' | '"' => out.extend(['\\', c]),
+            // Only a leading one would make the text a resource reference.
+            '@' | '?' if at_start => out.extend(['\\', c]),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if c.is_whitespace() || c.is_control() => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+        space_is_dropped = plain_space;
+        at_start = false;
+    }
+    out
 }
 
-/// Check whether a string value contains inline XML (like xliff:g tags).
-fn contains_inline_xml(s: &str) -> bool {
-    s.contains("<xliff:g") || s.contains("</xliff:g>")
+/// A text from another format in which `<xliff:g>` marks the placeholders
+fn with_placeholder_tags(text: &str) -> Result<InlineText, ParseError> {
+    static MARKED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(<xliff:g(?:\s[^<>]*)?>)([^<]*)(</xliff:g>)").expect("valid regex")
+    });
+    let mut read = InlineText::default();
+    let mut end = 0;
+    for marked in MARKED.captures_iter(text) {
+        let whole = marked.get(0).expect("the whole match");
+        read.text.push_str(&text[end..whole.start()]);
+        read.push_tag(&marked[1], Some(String::new()))?;
+        read.text.push_str(&marked[2]);
+        read.push_tag(&marked[3], Some(String::new()))?;
+        end = whole.end();
+    }
+    read.text.push_str(&text[end..]);
+    Ok(read)
+}
+
+/// True when aapt2 refuses the text unless it is marked `formatted="false"`:
+/// it has two or more substitutions and not all of them are numbered (`%1$s`).
+fn has_unnumbered_substitutions(text: &str) -> bool {
+    let mut count = 0;
+    let mut unnumbered = false;
+    let mut rest = text;
+    while let Some(percent) = rest.find('%') {
+        rest = &rest[percent + 1..];
+        if let Some(after) = rest.strip_prefix(['%', 'n']) {
+            rest = after;
+            continue;
+        }
+        if rest.is_empty() {
+            break;
+        }
+        count += 1;
+        let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        unnumbered |= after_digits.len() == rest.len() || !after_digits.starts_with('$');
+        // Conversions that only exist for dates: aapt2 skips such texts.
+        let conversion = rest
+            .trim_start_matches(|c: char| c.is_ascii_digit() || "-#+ ,(".contains(c))
+            .chars()
+            .next();
+        if conversion.is_some_and(|c| "DFKMWZkmwyz".contains(c)) {
+            return false;
+        }
+    }
+    count > 1 && unnumbered
+}
+
+/// The names the resource compiler accepts.
+fn is_valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || "_.-".contains(c))
+}
+
+/// XML comments must not contain `--`.
+fn write_comment(text: &str) -> String {
+    text.replace('\r', "")
+        .replace("--", "- -")
+        .replace("--", "- -")
 }
 
 /// Parse a translatable attribute value. Android XML recognizes "true" and "false".
@@ -428,128 +534,97 @@ fn parse_translatable(value: &str, key: &str) -> bool {
     }
 }
 
-/// Escape a string for use as an XML attribute value.
-fn xml_attr_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// The attributes of an element that holds an entry
+fn write_attributes(entry: &I18nEntry) -> String {
+    let mut out = format!(" name=\"{}\"", xml_attr_escape(&xml_key(name_of(entry))));
+    if entry.translatable == Some(false) {
+        out.push_str(" translatable=\"false\"");
+    }
+    let ext = match &entry.format_ext {
+        Some(FormatExtension::AndroidXml(ext)) => ext.clone(),
+        _ => AndroidXmlExt::default(),
+    };
+    let is_refused = |text: &String| has_unnumbered_substitutions(text);
+    let formatted = ext.formatted.or_else(|| match &entry.value {
+        EntryValue::Simple(text) if entry.translatable != Some(false) && is_refused(text) => {
+            Some(false)
+        }
+        _ => None,
+    });
+    if let Some(formatted) = formatted {
+        out.push_str(&format!(" formatted=\"{formatted}\""));
+    }
+    if let Some(product) = &ext.product {
+        out.push_str(&format!(" product=\"{}\"", xml_attr_escape(product)));
+    }
+    if let Some(checks) = &ext.tools_ignore {
+        out.push_str(&format!(" tools:ignore=\"{}\"", xml_attr_escape(checks)));
+    }
+    out
 }
 
 impl FormatWriter for Writer {
     fn write(&self, resource: &I18nResource) -> Result<Vec<u8>, WriteError> {
+        let is_android = resource.metadata.source_format == FormatId::AndroidXml;
         let mut out = String::new();
 
-        // XML declaration
-        out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-
-        // Check if any entry has xliff:g placeholders -> need namespace
-        let needs_xliff_ns = resource.entries.values().any(|entry| match &entry.value {
-            EntryValue::Simple(s) => contains_inline_xml(s),
-            EntryValue::Plural(ps) => {
-                contains_inline_xml(&ps.other)
-                    || ps.zero.as_deref().is_some_and(contains_inline_xml)
-                    || ps.one.as_deref().is_some_and(contains_inline_xml)
-                    || ps.two.as_deref().is_some_and(contains_inline_xml)
-                    || ps.few.as_deref().is_some_and(contains_inline_xml)
-                    || ps.many.as_deref().is_some_and(contains_inline_xml)
-            }
-            EntryValue::Array(items) => items.iter().any(|s| contains_inline_xml(s)),
-            _ => false,
-        });
-
-        // <resources>
-        if needs_xliff_ns {
-            out.push_str("<resources xmlns:xliff=\"urn:oasis:names:tc:xliff:document:1.2\">\n");
-        } else {
-            out.push_str("<resources>\n");
-        }
-
-        for (_key, entry) in &resource.entries {
-            // Write preceding comment if any
+        for entry in resource.entries.values() {
             for comment in &entry.comments {
-                out.push_str(&format!("    <!-- {} -->\n", comment.text));
+                out.push_str(&format!("    <!-- {} -->\n", write_comment(&comment.text)));
             }
 
-            match &entry.value {
+            let tagged = entry.tagged_value().filter(|_| is_android);
+            let (value, tags) = tagged.unwrap_or((&entry.value, &[]));
+            let xml = |text: &str| -> Result<String, WriteError> {
+                if !tags.is_empty() {
+                    return Ok(write_text(Tagged { text, tags }));
+                }
+                let InlineText { text, tags } = with_placeholder_tags(text)
+                    .map_err(|e| WriteError::Serialization(e.to_string()))?;
+                Ok(write_text(Tagged {
+                    text: &text,
+                    tags: &tags,
+                }))
+            };
+            let attributes = write_attributes(entry);
+
+            match value {
+                EntryValue::Simple(text) if text.is_empty() => {
+                    out.push_str(&format!("    <string{attributes} />\n"));
+                }
                 EntryValue::Simple(text) => {
-                    out.push_str("    <string name=\"");
-                    out.push_str(&xml_attr_escape(&entry.key));
-                    out.push('"');
-
-                    if entry.translatable == Some(false) {
-                        out.push_str(" translatable=\"false\"");
-                    }
-
-                    // Check for formatted attr in format_ext
-                    if let Some(FormatExtension::AndroidXml(ext)) = &entry.format_ext {
-                        if let Some(formatted) = ext.formatted {
-                            out.push_str(&format!(
-                                " formatted=\"{}\"",
-                                if formatted { "true" } else { "false" }
-                            ));
-                        }
-                        if let Some(ref product) = ext.product {
-                            out.push_str(&format!(" product=\"{}\"", xml_attr_escape(product)));
-                        }
-                    }
-
-                    if text.is_empty() {
-                        out.push_str(" />\n");
-                    } else if contains_inline_xml(text) {
-                        // Inline XML: write raw content (already properly formatted)
-                        out.push('>');
-                        out.push_str(text);
-                        out.push_str("</string>\n");
-                    } else {
-                        out.push('>');
-                        out.push_str(&xml_escape(text));
-                        out.push_str("</string>\n");
-                    }
+                    out.push_str(&format!(
+                        "    <string{attributes}>{}</string>\n",
+                        xml(text)?
+                    ));
                 }
 
-                EntryValue::Plural(plural_set) => {
-                    out.push_str("    <plurals name=\"");
-                    out.push_str(&xml_attr_escape(&entry.key));
-                    out.push_str("\">\n");
-
-                    // Write each quantity in CLDR order
-                    let quantities: &[(&str, &Option<String>)] = &[
-                        ("zero", &plural_set.zero),
-                        ("one", &plural_set.one),
-                        ("two", &plural_set.two),
-                        ("few", &plural_set.few),
-                        ("many", &plural_set.many),
+                EntryValue::Plural(set) => {
+                    out.push_str(&format!("    <plurals{attributes}>\n"));
+                    let quantities = [
+                        ("zero", set.zero.as_ref()),
+                        ("one", set.one.as_ref()),
+                        ("two", set.two.as_ref()),
+                        ("few", set.few.as_ref()),
+                        ("many", set.many.as_ref()),
+                        ("other", Some(&set.other)),
                     ];
-
-                    for (quantity, value) in quantities {
-                        if let Some(text) = value {
+                    for (quantity, text) in quantities {
+                        if let Some(text) = text {
+                            let text = xml(text)?;
                             out.push_str(&format!(
-                                "        <item quantity=\"{}\">{}</item>\n",
-                                quantity,
-                                xml_escape(text)
+                                "        <item quantity=\"{quantity}\">{text}</item>\n"
                             ));
                         }
                     }
-
-                    // Always write "other"
-                    out.push_str(&format!(
-                        "        <item quantity=\"other\">{}</item>\n",
-                        xml_escape(&plural_set.other)
-                    ));
-
                     out.push_str("    </plurals>\n");
                 }
 
                 EntryValue::Array(items) => {
-                    out.push_str("    <string-array name=\"");
-                    out.push_str(&xml_attr_escape(&entry.key));
-                    out.push_str("\">\n");
-
+                    out.push_str(&format!("    <string-array{attributes}>\n"));
                     for item in items {
-                        out.push_str(&format!("        <item>{}</item>\n", xml_escape(item)));
+                        out.push_str(&format!("        <item>{}</item>\n", xml(item)?));
                     }
-
                     out.push_str("    </string-array>\n");
                 }
 
@@ -562,12 +637,37 @@ impl FormatWriter for Writer {
             }
         }
 
-        out.push_str("</resources>\n");
-
-        Ok(out.into_bytes())
+        let mut root = BytesStart::new("resources");
+        if is_android {
+            push_prefixes(&mut root, &resource.metadata);
+            for (name, value) in &resource.metadata.properties {
+                if name.starts_with("tools:") {
+                    push_text_attr(&mut root, name, value);
+                }
+            }
+        }
+        if out.contains("<xliff:g") && get_attr(&root, b"xmlns:xliff").is_none() {
+            root.push_attribute(("xmlns:xliff", "urn:oasis:names:tc:xliff:document:1.2"));
+        }
+        let root = String::from_utf8_lossy(&root).into_owned();
+        let xml =
+            format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<{root}>\n{out}</resources>\n");
+        finish_xml(xml.into_bytes())
     }
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
+    }
+
+    fn keeps_tags_of(&self, source: FormatId) -> bool {
+        source == FormatId::AndroidXml
+    }
+
+    fn content_warnings(&self, resource: &I18nResource) -> Vec<DataLossWarning> {
+        let is_valid = |key: &str| {
+            let entry = resource.entries.get(key);
+            is_valid_name(entry.map_or(key, name_of))
+        };
+        rejected_names(resource, "Android", is_valid)
     }
 }

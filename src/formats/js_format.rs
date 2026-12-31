@@ -1,6 +1,7 @@
 use super::*;
 use indexmap::IndexMap;
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 pub struct Parser;
@@ -10,68 +11,140 @@ pub struct Writer;
 // Comment extraction
 // ---------------------------------------------------------------------------
 
-/// A single-line comment (//) found before a key.
-#[derive(Debug)]
-struct LineComment {
-    text: String,
-    /// The line number (0-based) on which this comment appears.
-    line: usize,
-}
-
-/// Extract single-line comments from the raw source text.
-/// Returns a vec of (line_number, comment_text).
-fn extract_line_comments(text: &str) -> Vec<LineComment> {
-    let mut comments = Vec::new();
-    for (line_no, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if let Some(stripped) = trimmed.strip_prefix("//") {
-            let text = stripped.trim().to_string();
-            comments.push(LineComment {
-                text,
-                line: line_no,
-            });
+/// The comments in an object literal, by the key right below them. One that is on
+/// a line with code is about that code.
+fn comments_by_key(script: &str) -> HashMap<String, Vec<String>> {
+    let mut found = HashMap::new();
+    let mut above: Vec<String> = Vec::new();
+    // The groups and lists around a place by their keys, and the place in a list
+    let mut open: Vec<(String, Option<usize>)> = Vec::new();
+    // The key of the value that comes next, or that its name comes first
+    let mut key = String::new();
+    let mut is_name = false;
+    let mut rest = script;
+    let mut breaks = 1;
+    loop {
+        let code = rest.trim_start();
+        breaks += rest[..rest.len() - code.len()].matches('\n').count();
+        if breaks > 1 && !above.is_empty() {
+            above.clear();
+        }
+        let Some(first) = code.chars().next() else {
+            return found;
+        };
+        let is_comment = code.starts_with("//") || code.starts_with("/*");
+        let end = match first {
+            '/' if code.starts_with("//") => code.find('\n'),
+            '/' if is_comment => code[2..].find("*/").map(|end| end + 4),
+            '"' | '\'' | '`' => end_of_string(code, first),
+            ',' | ':' | '{' | '}' | '[' | ']' => Some(1),
+            _ => code.find(|c: char| c.is_whitespace() || ",:{}[]\"'`/".contains(c)),
+        };
+        let end = end.unwrap_or(code.len()).max(first.len_utf8());
+        let token = &code[..end];
+        rest = &code[end..];
+        let is_line = std::mem::take(&mut breaks) > 0;
+        match first {
+            _ if is_comment => {
+                if is_line {
+                    above.extend(comment_text(token));
+                }
+            }
+            '{' => {
+                open.push((key.clone(), None));
+                is_name = true;
+            }
+            '[' => {
+                open.push((key.clone(), Some(0)));
+                key = join_key(&key, &position_name(0));
+                is_name = false;
+            }
+            '}' | ']' => {
+                open.pop();
+                // The rest of the script is not read.
+                if open.is_empty() && first == '}' {
+                    return found;
+                }
+                above.clear();
+                is_name = false;
+            }
+            ',' => match open.last_mut() {
+                Some((list, Some(position))) => {
+                    *position += 1;
+                    key = join_key(list, &position_name(*position));
+                }
+                group => is_name = group.is_some(),
+            },
+            ':' => is_name = false,
+            _ if is_name => {
+                let name = match first {
+                    '"' | '\'' => json5::from_str(token).unwrap_or_default(),
+                    _ => token.to_string(),
+                };
+                let group = open.last().map_or("", |(group, _)| group);
+                key = join_key(group, &name);
+                is_name = false;
+                if !above.is_empty() {
+                    found.insert(key.clone(), std::mem::take(&mut above));
+                }
+            }
+            _ => above.clear(),
         }
     }
-    comments
 }
 
-/// Given a key that appears on a certain line, find the comments immediately
-/// preceding it (contiguous // lines with no gap).
-fn find_comments_for_line(comments: &[LineComment], key_line: usize) -> Vec<String> {
-    if key_line == 0 {
-        return Vec::new();
-    }
-    let mut result = Vec::new();
-    let mut check_line = key_line - 1;
-    while let Some(c) = comments.iter().find(|c| c.line == check_line) {
-        result.push(c.text.clone());
-        if check_line == 0 {
-            break;
-        }
-        check_line -= 1;
-    }
-    result.reverse();
-    result
+/// Where a string ends that starts with this quote
+fn end_of_string(code: &str, quote: char) -> Option<usize> {
+    let mut is_escaped = false;
+    let end = code.char_indices().skip(1).find(|(_, c)| {
+        let is_end = *c == quote && !is_escaped;
+        is_escaped = *c == '\\' && !is_escaped;
+        is_end
+    });
+    end.map(|(end, _)| end + 1)
 }
 
-/// Find the line number where a key appears in the source text.
-/// This is a best-effort search using regex to find the key in the object literal.
-fn find_key_line(text: &str, key: &str) -> Option<usize> {
-    // The key might be quoted or unquoted. Check both forms.
-    for (line_no, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        // Check for: key: or "key": or 'key':
-        if trimmed.starts_with(&format!("{key}:"))
-            || trimmed.starts_with(&format!("{key} :"))
-            || trimmed.starts_with(&format!("\"{key}\":"))
-            || trimmed.starts_with(&format!("\"{key}\" :"))
-            || trimmed.starts_with(&format!("'{key}':"))
-            || trimmed.starts_with(&format!("'{key}' :"))
-        {
-            return Some(line_no);
+/// The text of a comment, if it has one
+fn comment_text(comment: &str) -> Option<String> {
+    let text = match comment.strip_prefix("//") {
+        Some(text) => text.trim().to_string(),
+        None => {
+            let lines = comment
+                .trim_start_matches('/')
+                .trim_end_matches("*/")
+                .lines();
+            let lines = lines.map(|line| line.trim().trim_start_matches('*').trim());
+            let lines: Vec<&str> = lines.collect();
+            lines.join("\n").trim().to_string()
         }
+    };
+    Some(text).filter(|text| !text.is_empty())
+}
+
+/// Give the entries the comments above them in the script. A plural has those of all
+/// its forms.
+pub(super) fn add_comments(entries: &mut IndexMap<String, I18nEntry>, script: &str) {
+    let mut comments = comments_by_key(script);
+    if comments.is_empty() {
+        return;
     }
-    None
+    for (key, entry) in entries {
+        let texts = match &entry.value {
+            EntryValue::Plural(_) => {
+                let forms = PLURAL_SUFFIXES.iter();
+                let texts = forms.filter_map(|(form, _)| comments.remove(&format!("{key}{form}")));
+                texts.flatten().collect()
+            }
+            _ => comments.remove(key).unwrap_or_default(),
+        };
+        let texts = texts.into_iter().map(|text| Comment {
+            text,
+            role: CommentRole::Translator,
+            priority: None,
+            annotates: None,
+        });
+        entry.comments = texts.collect();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +192,7 @@ fn detect_quote_style(text: &str) -> Option<char> {
 
 /// Find the outermost object literal { ... } in the source text.
 /// Returns the substring including the braces.
-fn extract_object_literal(text: &str) -> Option<&str> {
+pub(super) fn extract_object_literal(text: &str) -> Option<&str> {
     let start = text.find('{')?;
     let bytes = text.as_bytes();
     let mut depth = 0;
@@ -252,162 +325,34 @@ fn strip_js_comments(text: &str) -> String {
     result
 }
 
-/// Clean a JS object literal so it can be parsed as JSON:
-/// 1. Convert single-quoted strings to double-quoted
-/// 2. Quote unquoted keys
-/// 3. Remove trailing commas before } or ]
-fn clean_object_for_json(text: &str) -> String {
-    // First, strip comments
-    let no_comments = strip_js_comments(text);
-
-    // Process character by character to handle quoting properly
-    let chars: Vec<char> = no_comments.chars().collect();
-    let len = chars.len();
-    let mut result = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        // Handle double-quoted strings (pass through)
-        if chars[i] == '"' {
-            result.push('"');
-            i += 1;
-            while i < len {
-                if chars[i] == '\\' {
-                    result.push(chars[i]);
-                    i += 1;
-                    if i < len {
-                        result.push(chars[i]);
-                        i += 1;
-                    }
-                    continue;
-                }
-                if chars[i] == '"' {
-                    result.push('"');
-                    i += 1;
-                    break;
-                }
-                result.push(chars[i]);
-                i += 1;
-            }
-            continue;
-        }
-
-        // Convert single-quoted strings to double-quoted
-        if chars[i] == '\'' {
-            result.push('"');
-            i += 1;
-            while i < len {
-                if chars[i] == '\\' {
-                    i += 1;
-                    if i < len {
-                        match chars[i] {
-                            '\'' => {
-                                // \' in single-quoted → just '
-                                result.push('\'');
-                            }
-                            '"' => {
-                                // " inside single-quoted doesn't need escaping in source,
-                                // but needs escaping in double-quoted output
-                                result.push('\\');
-                                result.push('"');
-                            }
-                            other => {
-                                result.push('\\');
-                                result.push(other);
-                            }
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                if chars[i] == '\'' {
-                    result.push('"');
-                    i += 1;
-                    break;
-                }
-                // Escape any unescaped double quotes inside what was a single-quoted string
-                if chars[i] == '"' {
-                    result.push('\\');
-                    result.push('"');
-                    i += 1;
-                    continue;
-                }
-                result.push(chars[i]);
-                i += 1;
-            }
-            continue;
-        }
-
-        // Handle unquoted keys: identifier followed by :
-        // Must be at a position where a key is expected (after { or ,)
-        if is_js_identifier_start(chars[i]) {
-            // Collect the identifier
-            let start = i;
-            while i < len && is_js_identifier_char(chars[i]) {
-                i += 1;
-            }
-            let ident = &no_comments[start..i];
-
-            // Skip whitespace
-            let mut j = i;
-            while j < len && chars[j].is_whitespace() {
-                j += 1;
-            }
-
-            // Check if followed by ':'  — if so, this is an unquoted key
-            if j < len && chars[j] == ':' {
-                result.push('"');
-                result.push_str(ident);
-                result.push('"');
-                // Don't consume the colon, let the main loop handle it
-            } else {
-                // Not a key, just a bare identifier (e.g., true, false, null)
-                result.push_str(ident);
-            }
-            continue;
-        }
-
-        result.push(chars[i]);
-        i += 1;
-    }
-
-    // Remove trailing commas before } or ]
-    remove_trailing_commas(&result)
-}
-
-fn is_js_identifier_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_' || c == '$'
-}
-
-fn is_js_identifier_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '$'
-}
-
-/// Remove trailing commas in JSON (commas followed by } or ]).
-fn remove_trailing_commas(text: &str) -> String {
-    static RE_TRAILING_COMMA: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r",(\s*[}\]])").expect("valid regex"));
-    RE_TRAILING_COMMA.replace_all(text, "$1").to_string()
+/// Parse the object literal of a script. JSON5 covers the JavaScript syntax
+/// locale files use: unquoted keys, both quote styles and their escapes,
+/// trailing commas.
+pub(super) fn parse_object_literal(text: &str) -> Result<serde_json::Value, ParseError> {
+    // Without the comments, an apostrophe or brace in one cannot end the object.
+    let code = strip_js_comments(text);
+    let literal = extract_object_literal(&code).ok_or_else(|| {
+        ParseError::InvalidFormat("No object literal found in the script".to_string())
+    })?;
+    parse_json5(literal)
+        .map_err(|e| ParseError::Json(format!("Failed to parse the object literal: {e}")))
 }
 
 // ---------------------------------------------------------------------------
 // Flatten JSON to dot-separated keys
 // ---------------------------------------------------------------------------
 
-fn flatten_json_object(
+pub(super) fn flatten_json_object(
     obj: &serde_json::Map<String, serde_json::Value>,
     prefix: &str,
     out: &mut IndexMap<String, String>,
+    lists: &mut IndexMap<String, I18nEntry>,
 ) {
     for (key, value) in obj {
-        let full_key = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}.{key}")
-        };
+        let full_key = join_key(prefix, key);
         match value {
             serde_json::Value::Object(nested) => {
-                flatten_json_object(nested, &full_key, out);
+                flatten_json_object(nested, &full_key, out, lists);
             }
             serde_json::Value::String(s) => {
                 out.insert(full_key, s.clone());
@@ -421,10 +366,19 @@ fn flatten_json_object(
             serde_json::Value::Null => {
                 out.insert(full_key, String::new());
             }
-            serde_json::Value::Array(arr) => {
-                let s = serde_json::to_string(arr).unwrap_or_else(|_| "[]".to_string());
-                out.insert(full_key, s);
-            }
+            serde_json::Value::Array(items) => match json_list(items) {
+                Ok(texts) => {
+                    lists.insert(
+                        full_key.clone(),
+                        I18nEntry {
+                            key: full_key,
+                            value: EntryValue::Array(texts),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Err(group) => flatten_json_object(&group, &full_key, out, lists),
+            },
         }
     }
 }
@@ -433,11 +387,7 @@ fn flatten_json_object(
 // Group flat keys into IR entries with plural detection
 // ---------------------------------------------------------------------------
 
-fn group_entries(
-    flat: &IndexMap<String, String>,
-    source_text: &str,
-    line_comments: &[LineComment],
-) -> IndexMap<String, I18nEntry> {
+pub(super) fn group_entries(flat: &IndexMap<String, String>) -> IndexMap<String, I18nEntry> {
     let mut entries: IndexMap<String, I18nEntry> = IndexMap::new();
     let mut consumed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let all_keys: Vec<String> = flat.keys().cloned().collect();
@@ -449,16 +399,14 @@ fn group_entries(
         }
         if let Some((base, _cat)) = strip_plural_suffix(key) {
             let other_key = format!("{base}_other");
-            if flat.contains_key(&other_key) && !consumed.contains(&other_key) {
+            let is_plural = flat.contains_key(&other_key) && !flat.contains_key(base);
+            if is_plural && !consumed.contains(&other_key) {
                 let ps = collect_plural(base, flat, &mut consumed);
-                // Get comments for the first plural key
-                let comments = build_comments_for_key(base, source_text, line_comments);
                 entries.insert(
                     base.to_string(),
                     I18nEntry {
                         key: base.to_string(),
                         value: EntryValue::Plural(ps),
-                        comments,
                         ..Default::default()
                     },
                 );
@@ -471,13 +419,11 @@ fn group_entries(
         if consumed.contains(key) {
             continue;
         }
-        let comments = build_comments_for_key(key, source_text, line_comments);
         entries.insert(
             key.clone(),
             I18nEntry {
                 key: key.clone(),
                 value: EntryValue::Simple(value.clone()),
-                comments,
                 ..Default::default()
             },
         );
@@ -510,71 +456,14 @@ fn collect_plural(
     ps
 }
 
-fn build_comments_for_key(
-    key: &str,
-    source_text: &str,
-    line_comments: &[LineComment],
-) -> Vec<Comment> {
-    // Find the leaf key name (last segment after the last dot)
-    let leaf = key.rsplit('.').next().unwrap_or(key);
-    if let Some(line_no) = find_key_line(source_text, leaf) {
-        let texts = find_comments_for_line(line_comments, line_no);
-        texts
-            .into_iter()
-            .filter(|t| !t.is_empty())
-            .map(|t| Comment {
-                text: t,
-                role: CommentRole::Translator,
-                priority: None,
-                annotates: None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Unflatten dot-separated keys to nested JSON
-// ---------------------------------------------------------------------------
-
-fn unflatten_to_json(flat: &IndexMap<String, String>) -> serde_json::Value {
-    let mut root = serde_json::Map::new();
-    for (key, value) in flat {
-        let parts: Vec<&str> = key.split('.').collect();
-        insert_nested(&mut root, &parts, value);
-    }
-    serde_json::Value::Object(root)
-}
-
-fn insert_nested(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
-    parts: &[&str],
-    value: &str,
-) {
-    if parts.len() == 1 {
-        obj.insert(
-            parts[0].to_string(),
-            serde_json::Value::String(value.to_string()),
-        );
-        return;
-    }
-
-    let child = obj
-        .entry(parts[0].to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-
-    if let serde_json::Value::Object(ref mut child_obj) = child {
-        insert_nested(child_obj, &parts[1..], value);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Writer helpers
 // ---------------------------------------------------------------------------
 
 /// Expand IR entries into flat key-value pairs, expanding plurals to suffixed keys.
-fn expand_entries_to_flat(entries: &IndexMap<String, I18nEntry>) -> IndexMap<String, String> {
+pub(super) fn expand_entries_to_flat(
+    entries: &IndexMap<String, &I18nEntry>,
+) -> IndexMap<String, String> {
     let mut flat = IndexMap::new();
     for (key, entry) in entries {
         match &entry.value {
@@ -599,10 +488,8 @@ fn expand_entries_to_flat(entries: &IndexMap<String, I18nEntry>) -> IndexMap<Str
                 }
                 flat.insert(format!("{key}_other"), ps.other.clone());
             }
-            EntryValue::Array(arr) => {
-                let json_arr = serde_json::to_string(arr).unwrap_or_else(|_| "[]".to_string());
-                flat.insert(key.clone(), json_arr);
-            }
+            // `nested_json` takes them from the entries.
+            EntryValue::Array(_) => {}
             EntryValue::Select(ss) => {
                 let val = ss.cases.get("other").cloned().unwrap_or_default();
                 flat.insert(key.clone(), val);
@@ -615,31 +502,49 @@ fn expand_entries_to_flat(entries: &IndexMap<String, I18nEntry>) -> IndexMap<Str
     flat
 }
 
-/// Format a JSON value as a JavaScript object literal with the given indent.
-fn json_to_js_object(value: &serde_json::Value, indent: usize, quote: char) -> String {
-    let indent_str = "  ".repeat(indent);
+/// Write a value of an object literal, with the comments of the entries in it.
+pub(super) fn write_value(
+    value: &serde_json::Value,
+    entries: &IndexMap<String, &I18nEntry>,
+    indent: usize,
+    quote: char,
+    key: &str,
+) -> String {
     let inner_indent = "  ".repeat(indent + 1);
-
     match value {
         serde_json::Value::Object(map) => {
             if map.is_empty() {
                 return "{}".to_string();
             }
-            let mut lines = Vec::new();
-            lines.push("{".to_string());
-            let entries: Vec<_> = map.iter().collect();
-            for (i, (key, val)) in entries.iter().enumerate() {
-                let comma = if i < entries.len() - 1 { "," } else { "" };
-                let formatted_val = json_to_js_object(val, indent + 1, quote);
-                // Use unquoted key if it's a valid JS identifier, otherwise quote it
-                let key_str = if is_valid_js_identifier(key) {
-                    key.to_string()
-                } else {
-                    format!("{quote}{key}{quote}")
+            let mut lines = vec!["{".to_string()];
+            // The plural whose forms are being written
+            let mut plural = None;
+            for (i, (name, member)) in map.iter().enumerate() {
+                let key = join_key(key, name);
+                let comma = if i < map.len() - 1 { "," } else { "" };
+                let base = strip_plural_suffix(&key).and_then(|(base, _)| entries.get(base));
+                let base = base.filter(|entry| matches!(entry.value, EntryValue::Plural(_)));
+                let entry = match (entries.get(&key), base) {
+                    (None, Some(base)) if plural == Some(&base.key) => None,
+                    (own, base) => own.or(base),
                 };
-                lines.push(format!("{inner_indent}{key_str}: {formatted_val}{comma}"));
+                plural = base.map(|entry| &entry.key);
+                let comments = entry.iter().flat_map(|entry| &entry.comments);
+                for comment in comments.filter(|comment| !comment.text.is_empty()) {
+                    for line in comment_lines(&comment.text) {
+                        lines.push(format!("{inner_indent}// {line}"));
+                    }
+                }
+                // Use unquoted key if it's a valid JS identifier, otherwise quote it
+                let name = if is_valid_js_identifier(name) {
+                    name.to_string()
+                } else {
+                    format!("{quote}{}{quote}", escape_js_string(name, quote))
+                };
+                let member = write_value(member, entries, indent + 1, quote, &key);
+                lines.push(format!("{inner_indent}{name}: {member}{comma}"));
             }
-            lines.push(format!("{indent_str}}}"));
+            lines.push(format!("{}}}", "  ".repeat(indent)));
             lines.join("\n")
         }
         serde_json::Value::String(s) => {
@@ -647,14 +552,12 @@ fn json_to_js_object(value: &serde_json::Value, indent: usize, quote: char) -> S
             let escaped = escape_js_string(s, quote);
             format!("{quote}{escaped}{quote}")
         }
-        serde_json::Value::Array(arr) => {
-            if arr.is_empty() {
-                return "[]".to_string();
-            }
-            let items: Vec<String> = arr
-                .iter()
-                .map(|v| json_to_js_object(v, indent + 1, quote))
-                .collect();
+        serde_json::Value::Array(items) => {
+            let item = |(i, item): (usize, &serde_json::Value)| {
+                let key = join_key(key, &position_name(i));
+                write_value(item, entries, indent + 1, quote, &key)
+            };
+            let items: Vec<String> = items.iter().enumerate().map(item).collect();
             format!("[{}]", items.join(", "))
         }
         serde_json::Value::Number(n) => n.to_string(),
@@ -735,29 +638,21 @@ impl FormatParser for Parser {
         let export_style = detect_export_style(text);
         let quote_style = detect_quote_style(text);
 
-        // Extract line comments from original source for later association
-        let line_comments = extract_line_comments(text);
-
-        // Extract the object literal
-        let obj_literal = extract_object_literal(text).ok_or_else(|| {
-            ParseError::InvalidFormat("No object literal found in JavaScript source".to_string())
-        })?;
-
-        // Clean and parse as JSON
-        let cleaned = clean_object_for_json(obj_literal);
-        let json_value: serde_json::Value = serde_json::from_str(&cleaned)
-            .map_err(|e| ParseError::Json(format!("Failed to parse JS object as JSON: {e}")))?;
+        let json_value = parse_object_literal(text)?;
 
         let obj = json_value
             .as_object()
             .ok_or_else(|| ParseError::InvalidFormat("Root value is not an object".to_string()))?;
 
         // Flatten nested structure to dot-separated keys
+        let mut lists = IndexMap::new();
         let mut flat = IndexMap::new();
-        flatten_json_object(obj, "", &mut flat);
+        flatten_json_object(obj, "", &mut flat, &mut lists);
 
         // Group entries with plural detection and comment association
-        let entries = group_entries(&flat, text, &line_comments);
+        let mut entries = group_entries(&flat);
+        entries.extend(lists);
+        add_comments(&mut entries, text);
 
         Ok(I18nResource {
             metadata: ResourceMetadata {
@@ -768,14 +663,14 @@ impl FormatParser for Parser {
                 })),
                 ..Default::default()
             },
-            entries,
+            entries: from_nested(entries),
         })
     }
 
     fn capabilities(&self) -> FormatCapabilities {
         FormatCapabilities {
             plurals: true,
-            arrays: false,
+            arrays: true,
             comments: true,
             context: false,
             source_string: false,
@@ -789,6 +684,8 @@ impl FormatParser for Parser {
             alternatives: false,
             source_references: false,
             custom_properties: false,
+            nests_keys: true,
+            ..Default::default()
         }
     }
 }
@@ -809,10 +706,11 @@ impl FormatWriter for Writer {
         };
 
         // Expand entries to flat key-value pairs
-        let flat = expand_entries_to_flat(&resource.entries);
+        let entries = to_nested(resource);
+        let flat = expand_entries_to_flat(&entries);
 
         // Build nested JSON structure
-        let nested = unflatten_to_json(&flat);
+        let nested = nested_json(&flat, &entries);
 
         // Build the output with appropriate export statement
         let mut output = String::new();
@@ -825,9 +723,7 @@ impl FormatWriter for Writer {
 
         output.push_str(prefix);
 
-        // We need to write the object with comments. Rebuild the output manually.
-        let inner_output = write_js_object_with_comments(&nested, &resource.entries, 0, quote);
-        output.push_str(&inner_output);
+        output.push_str(&write_value(&nested, &entries, 0, quote, ""));
         output.push_str(";\n");
 
         Ok(output.into_bytes())
@@ -835,75 +731,6 @@ impl FormatWriter for Writer {
 
     fn capabilities(&self) -> FormatCapabilities {
         Parser.capabilities()
-    }
-}
-
-/// Write a JS object literal with inline comments for entries that have them.
-fn write_js_object_with_comments(
-    value: &serde_json::Value,
-    entries: &IndexMap<String, I18nEntry>,
-    indent: usize,
-    quote: char,
-) -> String {
-    write_js_object_inner(value, entries, indent, quote, "")
-}
-
-fn write_js_object_inner(
-    value: &serde_json::Value,
-    entries: &IndexMap<String, I18nEntry>,
-    indent: usize,
-    quote: char,
-    key_prefix: &str,
-) -> String {
-    let indent_str = "  ".repeat(indent);
-    let inner_indent = "  ".repeat(indent + 1);
-
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.is_empty() {
-                return "{}".to_string();
-            }
-            let mut lines = Vec::new();
-            lines.push("{".to_string());
-            let map_entries: Vec<_> = map.iter().collect();
-            for (i, (key, val)) in map_entries.iter().enumerate() {
-                let full_key = if key_prefix.is_empty() {
-                    key.to_string()
-                } else {
-                    format!("{key_prefix}.{key}")
-                };
-
-                let comma = if i < map_entries.len() - 1 { "," } else { "" };
-
-                // Check if there are comments for this entry
-                // For plural entries, check the base key
-                if let Some(entry) = entries.get(&full_key) {
-                    for c in &entry.comments {
-                        if !c.text.is_empty() {
-                            lines.push(format!("{inner_indent}// {}", c.text));
-                        }
-                    }
-                }
-
-                let key_str = if is_valid_js_identifier(key) {
-                    key.to_string()
-                } else {
-                    format!("{quote}{key}{quote}")
-                };
-
-                if val.is_object() {
-                    let nested_str =
-                        write_js_object_inner(val, entries, indent + 1, quote, &full_key);
-                    lines.push(format!("{inner_indent}{key_str}: {nested_str}{comma}"));
-                } else {
-                    let formatted_val = json_to_js_object(val, indent + 1, quote);
-                    lines.push(format!("{inner_indent}{key_str}: {formatted_val}{comma}"));
-                }
-            }
-            lines.push(format!("{indent_str}}}"));
-            lines.join("\n")
-        }
-        other => json_to_js_object(other, indent, quote),
     }
 }
 
@@ -954,23 +781,20 @@ mod tests {
 
     #[test]
     fn test_clean_object_for_json_single_quotes() {
-        let cleaned = clean_object_for_json("{ greeting: 'Hello' }");
-        let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+        let parsed = parse_object_literal("{ greeting: 'Hello' }").unwrap();
         assert_eq!(parsed["greeting"], "Hello");
     }
 
     #[test]
     fn test_clean_object_for_json_unquoted_keys() {
-        let cleaned = clean_object_for_json("{ greeting: \"Hello\", farewell: \"Bye\" }");
-        let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+        let parsed = parse_object_literal("{ greeting: \"Hello\", farewell: \"Bye\" }").unwrap();
         assert_eq!(parsed["greeting"], "Hello");
         assert_eq!(parsed["farewell"], "Bye");
     }
 
     #[test]
     fn test_clean_object_for_json_trailing_comma() {
-        let cleaned = clean_object_for_json("{ greeting: \"Hello\", }");
-        let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+        let parsed = parse_object_literal("{ greeting: \"Hello\", }").unwrap();
         assert_eq!(parsed["greeting"], "Hello");
     }
 

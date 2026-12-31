@@ -521,6 +521,7 @@ fn construct_and_write_simple() {
             format_ext: Some(FormatExtension::Xcstrings(XcstringsExt {
                 extraction_state: None,
                 version: Some("1.0".to_string()),
+                ..Default::default()
             })),
             ..Default::default()
         },
@@ -565,6 +566,7 @@ fn construct_and_write_plural() {
             format_ext: Some(FormatExtension::Xcstrings(XcstringsExt {
                 extraction_state: None,
                 version: Some("1.0".to_string()),
+                ..Default::default()
             })),
             ..Default::default()
         },
@@ -611,6 +613,7 @@ fn construct_and_write_device_variants() {
             format_ext: Some(FormatExtension::Xcstrings(XcstringsExt {
                 extraction_state: None,
                 version: Some("1.0".to_string()),
+                ..Default::default()
             })),
             ..Default::default()
         },
@@ -636,7 +639,7 @@ fn capabilities_correct() {
     assert!(caps.device_variants);
     assert!(!caps.arrays);
     assert!(!caps.context);
-    assert!(!caps.source_string);
+    assert!(caps.source_string);
     assert!(!caps.nested_keys);
     assert!(!caps.inline_markup);
     assert!(!caps.select_gender);
